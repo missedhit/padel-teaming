@@ -1,6 +1,6 @@
 // Network first, cache as a fallback: you always get the latest version when
 // online, and a reload still works when the signal at the court is poor.
-const CACHE = 'padel-planner-v1';
+const CACHE = 'padel-planner-v2';
 const ASSETS = [
   './',
   'index.html',
@@ -13,12 +13,16 @@ const ASSETS = [
   'js/store.js',
   'js/engine/analyze.js',
   'js/engine/fairness.js',
+  'js/engine/history.js',
+  'js/engine/ratings.js',
   'js/engine/recommend.js',
   'js/engine/replan.js',
   'js/engine/rng.js',
   'js/engine/schedule.js',
   'js/engine/scoring.js',
   'js/engine/timing.js',
+  'js/ui/form.js',
+  'js/ui/history.js',
   'js/ui/plan.js',
   'js/ui/play.js',
   'js/ui/rounds.js',

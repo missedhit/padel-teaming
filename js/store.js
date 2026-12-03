@@ -79,3 +79,27 @@ export async function decodeShare(fragment) {
     return null;
   }
 }
+
+// ---------- library: saved players and past sessions ----------
+// Kept under its own key so starting a new session or opening a shared link never touches it.
+const LIBRARY_KEY = 'padel-library-v1';
+const MAX_SESSIONS = 60;
+
+export function loadLibrary() {
+  try {
+    const lib = JSON.parse(localStorage.getItem(LIBRARY_KEY) || 'null');
+    if (lib && Array.isArray(lib.roster) && Array.isArray(lib.history)) return lib;
+  } catch {
+    // fall through to an empty library
+  }
+  return { roster: [], history: [] };
+}
+
+export function saveLibrary(lib) {
+  try {
+    lib.history = lib.history.slice(-MAX_SESSIONS);
+    localStorage.setItem(LIBRARY_KEY, JSON.stringify(lib));
+  } catch {
+    // storage unavailable: the library lasts for this visit only
+  }
+}

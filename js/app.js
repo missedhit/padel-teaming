@@ -1,5 +1,5 @@
 // Controller: owns the state, renders the current screen, handles events.
-import { load, save, defaultState, encodeShare, decodeShare } from './store.js';
+import { load, save, defaultState, encodeShare, decodeShare, loadLibrary, saveLibrary } from './store.js';
 import { recommend, explain } from './engine/recommend.js';
 import { buildSchedule, replan, firstOpenRound, joinOffset } from './engine/replan.js';
 import { FORMATS, roundMinutes } from './engine/timing.js';
@@ -9,12 +9,18 @@ import { planView } from './ui/plan.js';
 import { playView, measuredRoundMinutes, timeLeft, progressText } from './ui/play.js';
 import { currentRoundIndex } from './ui/rounds.js';
 import { shareText } from './ui/share.js';
+import { liveForm, formBanner } from './ui/form.js';
+import { historyView, historyForm } from './ui/history.js';
+import { sessionRecord, keyOf } from './engine/history.js';
 import { toast, copyText, plural } from './ui/util.js';
 
 const root = document.getElementById('app');
 let state = load() || defaultState();
 let setupErrors = [];
 let adjust = null; // unsaved edits on the Adjust tab
+const lib = loadLibrary(); // saved players and past sessions
+let rosterEditing = false;
+let historyPick = null;
 
 async function importFromHash() {
   if (!/^#[sz]=/.test(location.hash)) return;
@@ -47,8 +53,9 @@ function freshAdjust() {
 function render(keepScroll = false) {
   const y = window.scrollY;
   let html = '';
-  if (state.screen !== 'setup' && !state.plan) state.screen = 'setup';
-  if (state.screen === 'setup') html = setupView(state, setupErrors);
+  if (state.screen !== 'setup' && state.screen !== 'history' && !state.plan) state.screen = 'setup';
+  if (state.screen === 'setup') html = setupView(state, setupErrors, lib, rosterEditing);
+  if (state.screen === 'history') html = historyView(lib, historyPick);
   if (state.screen === 'plan') html = planView(state, planView_());
   if (state.screen === 'play') {
     if (!adjust) adjust = freshAdjust();
@@ -66,6 +73,40 @@ function commit(keepScroll = false) {
 
 function newSeed() {
   return Math.floor(Math.random() * 1e9) + 1;
+}
+
+// ---------- saved players and history ----------
+
+// keepRatings: only add people who are missing; never overwrite a saved rating.
+function rememberPlayers(players, keepRatings = false) {
+  for (const p of players) {
+    const key = keyOf(p.name);
+    if (!key || /^player \d+$/.test(key)) continue;
+    const row = lib.roster.find((r) => r.key === key);
+    const rating = p.guessed ? null : p.rating;
+    if (row) {
+      row.name = p.name.replace(/ \(\d+\)$/, '');
+      if (rating !== null && !keepRatings) row.rating = rating;
+    } else if (!/ \(\d+\)$/.test(p.name)) {
+      lib.roster.push({ key, name: p.name, rating });
+    }
+  }
+  saveLibrary(lib);
+}
+
+function setRosterRating(key, rating) {
+  const row = lib.roster.find((r) => r.key === key);
+  if (row) row.rating = rating;
+  for (const p of state.setup.players) if (keyOf(p.name) === key) p.rating = String(rating);
+}
+
+function archiveSession() {
+  const record = state.plan && sessionRecord(state.plan);
+  if (!record) return false;
+  lib.history.push(record);
+  rememberPlayers(state.plan.players, true);
+  saveLibrary(lib);
+  return true;
 }
 
 // ---------- setup -> plan ----------
@@ -90,6 +131,7 @@ function buildPlan(formatId, seed = newSeed()) {
     return;
   }
   setupErrors = [];
+  rememberPlayers(players);
   const cand = rec.candidates.find((c) => c.format.id === formatId) || rec.candidates[0];
   const rounds = buildSchedule({
     players, courts: cfg.courts, kind: cand.format.kind,
@@ -108,7 +150,8 @@ function buildPlan(formatId, seed = newSeed()) {
 
 // ---------- live session ----------
 
-function applyReplan() {
+// fixed: { core, total } keeps that many rounds instead of fitting to the time left.
+function applyReplan(fixed = null) {
   const p = state.plan;
   const format = FORMATS[p.formatId];
   const open = firstOpenRound(p.rounds);
@@ -137,11 +180,14 @@ function applyReplan() {
   const used = adjust.keepCurrent ? rm : 0;
   const leftMin = Math.max(0, Number(adjust.leftMin) || 0);
   const leftMax = Math.max(leftMin, Number(adjust.leftMax) || 0);
-  const coreFit = Math.max(0, Math.floor((leftMin - used) / rm));
-  const totalFit = Math.max(coreFit, Math.floor((leftMax - used) / rm));
+  const coreFit = fixed ? fixed.core : Math.max(0, Math.floor((leftMin - used) / rm));
+  const totalFit = fixed ? fixed.total : Math.max(coreFit, Math.floor((leftMax - used) / rm));
 
+  // The scheduler balances on the entered rating plus what the results have shown.
+  const form = p.form || {};
+  const effective = players.map((pl) => ({ ...pl, rating: Math.max(0, Math.min(7, pl.rating + (form[pl.id] || 0))) }));
   const res = replan({
-    players, rounds: p.rounds, courts: p.cfg.courts, kind: format.kind,
+    players: effective, rounds: p.rounds, courts: p.cfg.courts, kind: format.kind,
     coreFit, totalFit, seed: newSeed(), keep,
   });
   if (!res.ok) {
@@ -197,6 +243,8 @@ function refreshProgress() {
   });
   const prog = document.getElementById('progress');
   if (prog) prog.textContent = progressText(p);
+  const banner = document.getElementById('formBanner');
+  if (banner) banner.innerHTML = formBanner(p);
   const meter = document.getElementById('meter');
   if (meter) meter.style.width = `${p.rounds.length ? (p.rounds.filter(roundDone).length / p.rounds.length) * 100 : 0}%`;
 }
@@ -300,11 +348,82 @@ const actions = {
   'remove-added'(el) { adjust.added.splice(Number(el.dataset.index), 1); adjust.message = ''; render(true); },
   replan() { applyReplan(); },
   'new-session'() {
-    if (!confirm('End this session? The schedule and scores are cleared. Player names are kept.')) return;
+    if (!confirm('End this session? Results are saved to History and the schedule is cleared.')) return;
+    const saved = archiveSession();
     state.plan = null;
     state.screen = 'setup';
     adjust = null;
     commit();
+    toast(saved ? 'Session saved to History' : 'Session ended (no scores to save)');
+  },
+  rebalance() {
+    const p = state.plan;
+    const form = liveForm(p);
+    p.form = Object.fromEntries(form.rows.filter((r) => r.significant).map((r) => [r.id, r.shift]));
+    adjust = freshAdjust();
+    const open = p.rounds.slice(firstOpenRound(p.rounds));
+    applyReplan({ core: open.filter((r) => !r.bonus).length, total: open.length });
+    adjust.message = '';
+    render(true);
+    toast('Remaining rounds re-balanced');
+  },
+  'save-form'() {
+    const form = liveForm(state.plan);
+    rememberPlayers(state.plan.players, true);
+    for (const r of form.flagged) setRosterRating(keyOf(r.name), r.suggested);
+    saveLibrary(lib);
+    save(state);
+    toast(`Saved ratings updated for ${form.flagged.map((r) => r.name).join(', ')}`);
+  },
+  'roster-toggle'(el) {
+    const s = state.setup;
+    const r = lib.roster.find((x) => x.key === el.dataset.key);
+    if (!r) return;
+    const at = s.players.findIndex((p) => keyOf(p.name) === r.key);
+    if (at >= 0) {
+      s.players.splice(at, 1);
+      if (!s.players.length) s.players.push({ id: `p${s.nextId++}`, name: '', rating: '' });
+    } else {
+      if (s.players.filter((p) => p.name.trim()).length >= MAX_PLAYERS) { toast(`The limit is ${MAX_PLAYERS} players.`); return; }
+      const rating = r.rating === null || r.rating === undefined ? '' : String(r.rating);
+      const empty = s.players.find((p) => p.name.trim() === '' && String(p.rating).trim() === '');
+      if (empty) { empty.name = r.name; empty.rating = rating; }
+      else s.players.push({ id: `p${s.nextId++}`, name: r.name, rating });
+    }
+    commit(true);
+  },
+  'roster-edit'() { rosterEditing = !rosterEditing; render(true); },
+  'roster-remove'(el) {
+    lib.roster = lib.roster.filter((r) => r.key !== el.dataset.key);
+    saveLibrary(lib);
+    if (!lib.roster.length) rosterEditing = false;
+    render(true);
+  },
+  'open-history'() { state.screen = 'history'; historyPick = null; render(); },
+  'close-history'() { state.screen = state.plan ? (state.plan.startedAt ? 'play' : 'plan') : 'setup'; commit(); },
+  'pick-player'(el) { historyPick = historyPick === el.dataset.key ? null : el.dataset.key; render(true); },
+  'delete-session'(el) {
+    if (!confirm('Delete this session from History?')) return;
+    lib.history = lib.history.filter((s) => s.id !== el.dataset.id);
+    saveLibrary(lib);
+    render(true);
+  },
+  'clear-history'() {
+    if (!confirm('Delete all past sessions? Saved players are kept.')) return;
+    lib.history = [];
+    saveLibrary(lib);
+    render();
+  },
+  'apply-history-form'() {
+    const rows = historyForm(lib);
+    for (const r of rows) {
+      if (!lib.roster.some((x) => x.key === r.key)) lib.roster.push({ key: r.key, name: r.name, rating: r.suggested });
+      setRosterRating(r.key, r.suggested);
+    }
+    saveLibrary(lib);
+    save(state);
+    render(true);
+    toast(`Saved ratings updated for ${rows.map((r) => r.name).join(', ')}`);
   },
   async 'share-text'() {
     const text = shareText(state.plan);
@@ -331,6 +450,8 @@ root.addEventListener('input', (e) => {
   if (el.dataset.field) {
     const row = state.setup.players.find((p) => p.id === el.closest('.prow').dataset.pid);
     if (row) row[el.dataset.field] = el.value;
+    const count = document.getElementById('pcount');
+    if (count) count.textContent = state.setup.players.filter((p) => p.name.trim() !== '' || String(p.rating).trim() !== '').length;
     save(state);
     return;
   }

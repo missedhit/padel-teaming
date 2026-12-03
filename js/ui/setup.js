@@ -1,6 +1,7 @@
 // Setup screen: time, courts, players.
 import { median } from '../engine/analyze.js';
-import { esc, fmtDuration } from './util.js';
+import { keyOf } from '../engine/history.js';
+import { esc, fmtDuration, fmtRating } from './util.js';
 
 export const MAX_PLAYERS = 16;
 export const MAX_COURTS = 4;
@@ -17,8 +18,28 @@ function option(value, label, selected) {
   return `<option value="${value}"${value === selected ? ' selected' : ''}>${label}</option>`;
 }
 
-export function setupView(state, errors = []) {
+function rosterView(s, lib, editing) {
+  if (!lib.roster.length) return '<p class="hint">Players you enter are saved here for next time, so setup becomes a few taps.</p>';
+  const here = new Set(s.players.map((p) => keyOf(p.name)).filter(Boolean));
+  const chips = [...lib.roster]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((r) => {
+      const on = here.has(r.key);
+      const rating = r.rating === null || r.rating === undefined ? '?' : fmtRating(r.rating);
+      return editing
+        ? `<button class="chip del" data-action="roster-remove" data-key="${esc(r.key)}" aria-label="Forget ${esc(r.name)}">${esc(r.name)} <small>${rating}</small> <b>&times;</b></button>`
+        : `<button class="chip${on ? ' on' : ''}" data-action="roster-toggle" data-key="${esc(r.key)}" aria-pressed="${on}">${esc(r.name)} <small>${rating}</small></button>`;
+    }).join('');
+  return `<div class="split">
+      <span class="label">${editing ? 'Tap a name to forget it' : "Who's here today?"}</span>
+      <button class="link tight" data-action="roster-edit">${editing ? 'Done' : 'Edit'}</button>
+    </div>
+    <div class="chips">${chips}</div>`;
+}
+
+export function setupView(state, errors = [], lib = { roster: [], history: [] }, rosterEditing = false) {
   const s = state.setup;
+  const named = s.players.filter((p) => p.name.trim() !== '' || String(p.rating).trim() !== '').length;
   const rows = s.players.map((p, i) => `
     <div class="prow" data-pid="${esc(p.id)}">
       <span class="pnum">${i + 1}</span>
@@ -31,7 +52,10 @@ export function setupView(state, errors = []) {
 
   return `
   <header class="top">
-    <h1>Padel Planner</h1>
+    <div class="split">
+      <h1>Padel Planner</h1>
+      ${lib.history.length ? '<button class="link tight" data-action="open-history">History</button>' : ''}
+    </div>
     <p>Tell it who is playing and for how long. It picks the format and the pairings.</p>
   </header>
 
@@ -62,8 +86,9 @@ export function setupView(state, errors = []) {
   <section class="card">
     <div class="split">
       <h2>Players</h2>
-      <span class="pill">${s.players.length}</span>
+      <span class="pill" id="pcount">${named}</span>
     </div>
+    ${rosterView(s, lib, rosterEditing)}
     <div class="phead"><span></span><span>Name</span><span>Rating</span><span></span></div>
     <div id="players">${rows}</div>
     <button class="ghost wide" data-action="add-player"${s.players.length >= MAX_PLAYERS ? ' disabled' : ''}>+ Add player</button>

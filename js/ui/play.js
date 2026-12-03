@@ -6,6 +6,7 @@ import { firstOpenRound } from '../engine/replan.js';
 import { esc, fmtRating, plural } from './util.js';
 import { roundsView, currentRoundIndex } from './rounds.js';
 import { fairnessTable } from './plan.js';
+import { formBanner, formCard } from './form.js';
 
 // Median of real round-to-round gaps. Gaps far from the model are ignored
 // (scores typed in afterwards in one go, or a long break).
@@ -45,6 +46,7 @@ function tableView(plan, format) {
   const lb = leaderboard(plan.players, plan.rounds);
   const any = lb.rows.some((r) => r.played > 0);
   if (!any) return '<section class="card"><p class="empty">No scores yet. Enter the first result in the Rounds tab.</p></section>';
+  const check = formCard(plan);
   const unit = format.kind === 'americano' ? 'Pts' : 'Games';
   const rows = lb.rows.map((r) => `<tr class="${r.active ? '' : 'left'}">
       <td>${r.rank ?? '-'}</td>
@@ -64,7 +66,7 @@ function tableView(plan, format) {
     <p class="hint">${lb.byAverage
       ? `Players have played different numbers of ${matchWord(format, 2)} so far, so the ranking uses the average per ${matchWord(format, 1)}.`
       : `Ranked on total ${unit === 'Pts' ? 'points' : 'games won'}, then on the difference.`}</p>
-  </section>`;
+  </section>${check}`;
 }
 
 function adjustView(plan, format, adjust) {
@@ -124,7 +126,8 @@ function adjustView(plan, format, adjust) {
 
   <section class="card">
     <h3>Finished?</h3>
-    <button class="ghost wide danger" data-action="new-session">End and start a new session</button>
+    <p class="hint">Ending saves the results to History and the players to your saved list.</p>
+    <button class="ghost wide danger" data-action="new-session">End session</button>
   </section>`;
 }
 
@@ -164,7 +167,8 @@ export function playView(state, view, adjust) {
 
   let body = '';
   if (tab === 'rounds') {
-    body = total
+    body = `<div class="banner" id="formBanner">${formBanner(plan)}</div>`;
+    body += total
       ? roundsView(plan.rounds, { editable: true, showRatings: false, showFairStops: sitOut, format, players: plan.players, multiCourt })
       : '<section class="card"><p class="empty">No rounds left. Use Adjust to plan more.</p></section>';
     if (total) {
