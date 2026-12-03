@@ -1,0 +1,128 @@
+// Setup screen: time, courts, players.
+import { median } from '../engine/analyze.js';
+import { esc, fmtDuration } from './util.js';
+
+export const MAX_PLAYERS = 16;
+export const MAX_COURTS = 4;
+
+function timeOptions(selected) {
+  const out = [];
+  for (let m = 30; m <= 300; m += 15) {
+    out.push(`<option value="${m}"${m === selected ? ' selected' : ''}>${fmtDuration(m)}</option>`);
+  }
+  return out.join('');
+}
+
+function option(value, label, selected) {
+  return `<option value="${value}"${value === selected ? ' selected' : ''}>${label}</option>`;
+}
+
+export function setupView(state, errors = []) {
+  const s = state.setup;
+  const rows = s.players.map((p, i) => `
+    <div class="prow" data-pid="${esc(p.id)}">
+      <span class="pnum">${i + 1}</span>
+      <input class="pname" type="text" data-field="name" value="${esc(p.name)}" placeholder="Name"
+        autocomplete="off" autocapitalize="words" enterkeyhint="next" maxlength="24" aria-label="Player ${i + 1} name">
+      <input class="prating" type="text" data-field="rating" value="${esc(p.rating)}" placeholder="3.5"
+        inputmode="decimal" autocomplete="off" enterkeyhint="next" maxlength="4" aria-label="Player ${i + 1} rating">
+      <button class="icon" data-action="remove-player" aria-label="Remove player ${i + 1}"${s.players.length <= 1 ? ' disabled' : ''}>&times;</button>
+    </div>`).join('');
+
+  return `
+  <header class="top">
+    <h1>Padel Planner</h1>
+    <p>Tell it who is playing and for how long. It picks the format and the pairings.</p>
+  </header>
+
+  <section class="card">
+    <h2>How long do you have?</h2>
+    <div class="grid2">
+      <label class="field">At least
+        <select data-setup="minMinutes">${timeOptions(s.minMinutes)}</select>
+      </label>
+      <label class="field">At most
+        <select data-setup="maxMinutes">${timeOptions(s.maxMinutes)}</select>
+      </label>
+    </div>
+    <p class="hint">The core plan fits the shorter time. Bonus rounds fill the rest.</p>
+  </section>
+
+  <section class="card">
+    <div class="split">
+      <h2>Courts</h2>
+      <div class="stepper">
+        <button data-action="courts" data-delta="-1" aria-label="Fewer courts"${s.courts <= 1 ? ' disabled' : ''}>&minus;</button>
+        <output>${s.courts}</output>
+        <button data-action="courts" data-delta="1" aria-label="More courts"${s.courts >= MAX_COURTS ? ' disabled' : ''}>+</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="split">
+      <h2>Players</h2>
+      <span class="pill">${s.players.length}</span>
+    </div>
+    <div class="phead"><span></span><span>Name</span><span>Rating</span><span></span></div>
+    <div id="players">${rows}</div>
+    <button class="ghost wide" data-action="add-player"${s.players.length >= MAX_PLAYERS ? ' disabled' : ''}>+ Add player</button>
+    <p class="hint">Rating is the Playtomic level, 0 to 7 (for example 2.5 or 3.75). Leave it blank if you do not know it.</p>
+  </section>
+
+  <details class="card">
+    <summary>Advanced</summary>
+    <div class="grid2">
+      <label class="field">Pace of play
+        <select data-setup="pace">
+          ${option('fast', 'Fast', s.pace)}${option('normal', 'Normal', s.pace)}${option('slow', 'Slow', s.pace)}
+        </select>
+      </label>
+      <label class="field">Warm-up
+        <select data-setup="warmup" data-num="1">
+          ${[0, 5, 10, 15].map((m) => option(m, m ? `${m} min` : 'None', s.warmup)).join('')}
+        </select>
+      </label>
+    </div>
+    <p class="hint">Round lengths are estimates. Once you start, the app measures your real pace.</p>
+  </details>
+
+  ${errors.length ? `<div class="card warn" role="alert"><ul>${errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
+
+  <div class="bar">
+    <button class="primary" data-action="build">Build the plan</button>
+  </div>`;
+}
+
+export function parseRating(text) {
+  const t = String(text ?? '').trim().replace(',', '.');
+  if (t === '') return { blank: true };
+  const value = Number(t);
+  if (!Number.isFinite(value) || value < 0 || value > 7) return { error: true };
+  return { value };
+}
+
+// Turns the raw form rows into clean players, or a list of problems.
+export function normalizePlayers(rows) {
+  const errors = [];
+  const used = rows
+    .map((row, i) => ({ row, i }))
+    .filter(({ row }) => row.name.trim() !== '' || String(row.rating).trim() !== '');
+  const players = [];
+  const seen = new Map();
+  for (const { row, i } of used) {
+    const rating = parseRating(row.rating);
+    let name = row.name.trim().replace(/\s+/g, ' ') || `Player ${i + 1}`;
+    if (rating.error) errors.push(`${name}: rating must be a number from 0 to 7.`);
+    const key = name.toLowerCase();
+    const count = (seen.get(key) || 0) + 1;
+    seen.set(key, count);
+    if (count > 1) name = `${name} (${count})`;
+    players.push({ id: row.id, name, rating: rating.value ?? null, guessed: !!rating.blank });
+  }
+  if (players.length < 4) errors.push(`Padel is doubles: add at least 4 players (you have ${players.length}).`);
+  const known = players.filter((p) => p.rating !== null).map((p) => p.rating);
+  const fallback = known.length ? median(known) : 3.5;
+  for (const p of players) if (p.rating === null) p.rating = fallback;
+  return { players, errors };
+}

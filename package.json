@@ -1,0 +1,10 @@
+{
+  "name": "padel-teaming",
+  "private": true,
+  "type": "module",
+  "description": "Fair padel session planner: format, pairings and sit-out rotation for any number of players.",
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\"",
+    "serve": "python3 -m http.server 8080"
+  }
+}
