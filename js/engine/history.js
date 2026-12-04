@@ -26,13 +26,49 @@ export function sessionRecord(plan, now = Date.now()) {
     rated: plan.cfg?.rated !== false,
     players: plan.players
       .filter((p) => inPlay.has(keyOf(p.name)))
-      .map((p) => ({ key: keyOf(p.name), name: p.name, rating: plan.cfg?.rated === false ? null : p.rating })),
+      .map((p) => ({ key: keyOf(p.name), name: p.name, rating: plan.cfg?.rated === false ? null : p.rating, ...(p.pid ? { pid: p.pid } : {}) })),
     matches,
     byAverage: lb.byAverage,
     standings: lb.rows.filter((r) => r.played).map((r) => ({
       key: keyOf(r.name), name: r.name, rank: r.rank, played: r.played, wins: r.wins, pts: r.pts, diff: r.diff, avg: r.avg,
     })),
   };
+}
+
+// Maps every player in the history to who they are today, so a renamed player keeps
+// one row. Order of trust: the stable player id, then the current name, then a former name.
+export function resolveHistory(history, roster = []) {
+  const byId = new Map(roster.filter((r) => r.id).map((r) => [r.id, r]));
+  const byKey = new Map(roster.map((r) => [r.key, r]));
+  const byAlias = new Map();
+  for (const r of roster) for (const a of r.aliases || []) if (!byKey.has(a)) byAlias.set(a, r);
+  return history.map((s) => {
+    const to = new Map();
+    const names = new Map();
+    for (const p of s.players) {
+      const row = (p.pid && byId.get(p.pid)) || byKey.get(p.key) || byAlias.get(p.key);
+      to.set(p.key, row ? row.key : p.key);
+      names.set(p.key, row ? row.name : p.name);
+    }
+    const k = (key) => to.get(key) ?? byKey.get(key)?.key ?? byAlias.get(key)?.key ?? key;
+    const n = (key, fallback) => names.get(key) ?? byKey.get(key)?.name ?? byAlias.get(key)?.name ?? fallback;
+    return {
+      ...s,
+      players: s.players.map((p) => ({ ...p, key: k(p.key), name: n(p.key, p.name) })),
+      standings: s.standings.map((st) => ({ ...st, key: k(st.key), name: n(st.key, st.name) })),
+      matches: s.matches.map((m) => ({ ...m, a: m.a.map(k), b: m.b.map(k) })),
+    };
+  });
+}
+
+// The headline numbers for one player's personal card.
+export function personalStats(history, key) {
+  const me = aggregate(history).find((r) => r.key === key);
+  if (!me || !me.played) return null;
+  const h2h = headToHead(history, key);
+  const partners = h2h.filter((r) => r.withPlayed >= 2).sort((x, y) => y.withWins / y.withPlayed - x.withWins / x.withPlayed || y.withPlayed - x.withPlayed);
+  const rivals = h2h.filter((r) => r.vsPlayed >= 2).sort((x, y) => x.vsWins / x.vsPlayed - y.vsWins / y.vsPlayed || y.vsPlayed - x.vsPlayed);
+  return { ...me, bestPartner: partners[0] || null, toughest: rivals[0] || null };
 }
 
 export function historyMatches(history) {

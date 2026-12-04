@@ -11,13 +11,14 @@ export function currentRoundIndex(rounds) {
 export function roundsView(rounds, opts) {
   const byId = new Map(opts.players.map((p) => [p.id, p]));
   const name = (id) => esc(byId.get(id)?.name ?? '?');
+  const tag = (id) => `<span${id === opts.me ? ' class="me"' : ''}>${name(id)}</span>`;
   const current = opts.editable || opts.highlight ? currentRoundIndex(rounds) : -1;
   const max = opts.format.target;
 
   const team = (ids, side) => {
     const sum = ids.reduce((s, id) => s + (byId.get(id)?.rating ?? 0), 0);
     return `<div class="team ${side}">
-      <span>${name(ids[0])}</span><span>${name(ids[1])}</span>
+      ${tag(ids[0])}${tag(ids[1])}
       ${opts.showRatings ? `<small>${fmtRating(sum)}</small>` : ''}
     </div>`;
   };
@@ -48,7 +49,7 @@ export function roundsView(rounds, opts) {
     }).join('');
 
     const sit = round.sit.length
-      ? `<div class="sit"><span>Sitting out</span> ${round.sit.map(name).join(', ')}</div>`
+      ? `<div class="sit"><span>Sitting out</span> ${round.sit.map((id) => (id === opts.me ? `<b class="me">${name(id)}</b>` : name(id))).join(', ')}</div>`
       : '';
     const rotation = opts.rotationAt === i + 1
       ? '<div class="fairstop rot"><span>Full rotation: everyone has partnered everyone</span></div>'

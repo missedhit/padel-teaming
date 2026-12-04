@@ -18,7 +18,7 @@ function option(value, label, selected) {
   return `<option value="${value}"${value === selected ? ' selected' : ''}>${label}</option>`;
 }
 
-function rosterView(s, lib, editing, rated) {
+function rosterView(s, lib, editing, rated, cloud = {}) {
   if (!lib.roster.length) return '<p class="hint">Players you enter are saved here for next time, so setup becomes a few taps.</p>';
   const here = new Set(s.players.map((p) => keyOf(p.name)).filter(Boolean));
   const chips = [...lib.roster]
@@ -26,15 +26,26 @@ function rosterView(s, lib, editing, rated) {
     .map((r) => {
       const on = here.has(r.key);
       const rating = !rated ? '' : r.rating === null || r.rating === undefined ? '?' : fmtRating(r.rating);
-      return editing
-        ? `<button class="chip del" data-action="roster-remove" data-key="${esc(r.key)}" aria-label="Forget ${esc(r.name)}">${esc(r.name)} ${rating ? `<small>${rating}</small>` : ''} <b>&times;</b></button>`
-        : `<button class="chip${on ? ' on' : ''}" data-action="roster-toggle" data-key="${esc(r.key)}" aria-pressed="${on}">${esc(r.name)}${rating ? ` <small>${rating}</small>` : ''}</button>`;
+      const mine = !!r.userId && r.userId === cloud.userId;
+      // Linked to another member: only they or the group owner change this player.
+      const locked = !!r.userId && !mine && !cloud.owner;
+      const mark = mine ? ' <em>you</em>' : r.userId ? ' <em>linked</em>' : '';
+      if (editing) {
+        return `<div class="arow">
+          <span>${esc(r.name)}${rating ? ` <small>${rating}</small>` : ''}${mark}</span>
+          ${locked ? '<small class="mail">only they or the owner can edit</small>' : `<span class="btns">
+            <button class="ghost small" data-action="roster-rename" data-key="${esc(r.key)}">Rename</button>
+            <button class="ghost small danger" data-action="roster-remove" data-key="${esc(r.key)}" aria-label="Forget ${esc(r.name)}">Forget</button>
+          </span>`}
+        </div>`;
+      }
+      return `<button class="chip${on ? ' on' : ''}" data-action="roster-toggle" data-key="${esc(r.key)}" aria-pressed="${on}">${esc(r.name)}${rating ? ` <small>${rating}</small>` : ''}${mark}</button>`;
     }).join('');
   return `<div class="split">
-      <span class="label">${editing ? 'Tap a name to forget it' : "Who's here today?"}</span>
+      <span class="label">${editing ? 'Rename keeps a player\'s history in one place' : "Who's here today?"}</span>
       <button class="link tight" data-action="roster-edit">${editing ? 'Done' : 'Edit'}</button>
     </div>
-    <div class="chips">${chips}</div>`;
+    <div class="${editing ? 'rosteredit' : 'chips'}">${chips}</div>`;
 }
 
 export function setupView(state, errors = [], lib = { roster: [], history: [] }, rosterEditing = false, cloud = {}) {
@@ -108,7 +119,7 @@ export function setupView(state, errors = [], lib = { roster: [], history: [] },
       <h2>Players</h2>
       <span class="pill" id="pcount">${named}</span>
     </div>
-    ${rosterView(s, lib, rosterEditing, rated)}
+    ${rosterView(s, lib, rosterEditing, rated, cloud)}
     <div class="phead"><span></span><span>Name</span>${rated ? '<span>Rating</span>' : ''}<span></span></div>
     <div id="players">${rows}</div>
     <button class="ghost wide" data-action="add-player"${s.players.length >= MAX_PLAYERS ? ' disabled' : ''}>+ Add player</button>

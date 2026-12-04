@@ -202,6 +202,19 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
 .tabs.two { grid-template-columns: 1fr 1fr; }
 form.addrow + form.addrow { margin-top: 8px; }
 
+/* ---------- players linked to accounts ---------- */
+.team .me, .sit .me { color: var(--accent); font-weight: 700; }
+.team .me::after { content: ' (you)'; font-weight: 500; font-size: 0.8em; }
+tr.me th, tr.me td { background: var(--accent-soft); }
+.meline { background: var(--accent-soft); border-radius: 12px; padding: 10px 12px; font-size: 0.92rem; font-weight: 600; }
+.meline:empty { display: none; }
+.chip em { font-style: normal; font-size: 0.72rem; font-weight: 600; opacity: 0.75; text-transform: uppercase; letter-spacing: 0.04em; }
+.chip.suggest { border-color: var(--accent); border-width: 2px; }
+.rosteredit .arow span em { font-style: normal; font-size: 0.72rem; color: var(--muted); text-transform: uppercase; margin-left: 6px; }
+.playsas { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; color: var(--muted); flex: 1 1 100%; }
+.playsas select { flex: 1; min-width: 0; min-height: 40px; }
+.card.mine { border: 1px solid var(--accent); }
+
 /* ---------- saved players ---------- */
 .label { font-size: 0.86rem; color: var(--muted); font-weight: 500; }
 .link.tight { padding: 0 4px; min-height: 36px; }

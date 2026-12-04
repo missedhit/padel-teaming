@@ -6,7 +6,7 @@ import { FORMATS, roundMinutes } from './engine/timing.js';
 import { validateScore, roundDone } from './engine/scoring.js';
 import { setupView, normalizePlayers, parseRating, MAX_PLAYERS, MAX_COURTS } from './ui/setup.js';
 import { planView } from './ui/plan.js';
-import { playView, measuredRoundMinutes, timeLeft, progressText } from './ui/play.js';
+import { playView, measuredRoundMinutes, timeLeft, progressText, meText } from './ui/play.js';
 import { currentRoundIndex } from './ui/rounds.js';
 import { shareText } from './ui/share.js';
 import { liveForm, formBanner } from './ui/form.js';
@@ -30,10 +30,12 @@ let acctUi = freshAcctUi();
 let groupLive = null; // the active group's session in progress, if any
 let stream = null; // live updates for the open shared session
 let streamUp = false;
+let streamSeen = false; // has the live connection opened at least once
 let watch = null; // read-only view opened from a watch link
 let watchStream = null;
 let rosterEditing = false;
 let historyPick = null;
+let backTo = 'setup'; // screen that History or Account was opened from
 
 async function importFromHash() {
   const special = location.hash.match(/^#(watch|join)=([A-Za-z0-9_-]{6,64})$/);
@@ -64,7 +66,7 @@ function planView_() {
   const cloud = c
     ? { shared: true, groupName: account.group?.name || 'your group', status: syncStatus() }
     : account.active && p.startedAt ? { canShare: true, groupName: account.group.name } : null;
-  return { rec, ex: explain(rec, p.formatId, p.cfg, p.basePlayers), cloud };
+  return { rec, ex: explain(rec, p.formatId, p.cfg, p.basePlayers), cloud, me: mePlayerId(p) };
 }
 
 function freshAdjust() {
@@ -96,9 +98,11 @@ function render(keepScroll = false) {
       label: account.signedIn ? account.group?.name || account.user.name : '',
       groupName: account.group?.name,
       live: !!groupLive && !state.plan?.cloud,
+      userId: account.active ? account.user.id : null,
+      owner: account.active && account.group.role === 'owner',
     });
   }
-  if (state.screen === 'history') html = historyView(lib, historyPick);
+  if (state.screen === 'history') html = historyView(lib, historyPick, meRow()?.key ?? null);
   if (state.screen === 'plan') html = planView(state, planView_());
   if (state.screen === 'play') {
     if (!adjust) adjust = freshAdjust();
@@ -114,11 +118,33 @@ function commit(keepScroll = false) {
   render(keepScroll);
 }
 
+// Leaves History or Account for the screen it was opened from.
+function goBack() {
+  const live = state.plan?.startedAt;
+  if (live) state.screen = 'play';
+  else state.screen = backTo === 'plan' && state.plan ? 'plan' : 'setup';
+  commit();
+}
+
 function newSeed() {
   return Math.floor(Math.random() * 1e9) + 1;
 }
 
 // ---------- saved players and history ----------
+
+// The saved player linked to the signed-in member, and that player in a plan.
+function meRow() {
+  return account.active ? lib.roster.find((r) => r.userId === account.user.id) || null : null;
+}
+function mePlayerId(plan) {
+  const row = meRow();
+  if (!row || !plan) return null;
+  const hit = plan.players.find((p) => p.pid && p.pid === row.id) || plan.players.find((p) => !p.pid && keyOf(p.name) === row.key);
+  return hit && hit.active !== false ? hit.id : null;
+}
+// Linked to another member: only they or the group owner may change this saved player.
+const isLocked = (row) => account.active && !!row?.userId && row.userId !== account.user.id && account.group.role !== 'owner';
+const localId = () => `l${Math.random().toString(36).slice(2, 10)}`;
 
 const groupLibKey = () => `padel-library-g-${account.group.id}`;
 function useLibrary() {
@@ -148,9 +174,10 @@ function rememberPlayers(players, keepRatings = false, noRatings = false) {
     if (!/ \(\d+\)$/.test(p.name)) shared.push({ name: p.name, rating, keep: keepRatings });
     if (row) {
       row.name = p.name.replace(/ \(\d+\)$/, '');
-      if (rating !== null && !keepRatings) row.rating = rating;
+      if (rating !== null && !keepRatings && !isLocked(row)) row.rating = rating;
+      if (!row.id && !account.active) row.id = localId();
     } else if (!/ \(\d+\)$/.test(p.name)) {
-      lib.roster.push({ key, name: p.name, rating });
+      lib.roster.push({ key, name: p.name, rating, ...(account.active ? {} : { id: localId() }) });
     }
   }
   persistLib();
@@ -159,8 +186,10 @@ function rememberPlayers(players, keepRatings = false, noRatings = false) {
 
 function setRosterRating(key, rating) {
   const row = lib.roster.find((r) => r.key === key);
+  if (isLocked(row)) return false;
   if (row) { row.rating = rating; pushRoster({ players: [{ name: row.name, rating }] }); }
   for (const p of state.setup.players) if (keyOf(p.name) === key) p.rating = String(rating);
+  return true;
 }
 
 function archiveSession() {
@@ -201,6 +230,11 @@ function buildPlan(formatId, seed = newSeed()) {
   }
   setupErrors = [];
   rememberPlayers(players, !rated, !rated);
+  // The stable player id travels with the session, so results stay with the player after a rename.
+  for (const p of players) {
+    const row = lib.roster.find((r) => r.key === keyOf(p.name));
+    if (row?.id) p.pid = row.id;
+  }
   const cand = rec.candidates.find((c) => c.format.id === formatId) || rec.candidates[0];
   const rounds = buildSchedule({
     players, courts: cfg.courts, kind: cand.format.kind,
@@ -314,6 +348,8 @@ function refreshProgress() {
   });
   const prog = document.getElementById('progress');
   if (prog) prog.textContent = progressText(p);
+  const meline = document.getElementById('meline');
+  if (meline) meline.textContent = meText(p, mePlayerId(p));
   const banner = document.getElementById('formBanner');
   if (banner) banner.innerHTML = formBanner(p);
   const meter = document.getElementById('meter');
@@ -399,7 +435,7 @@ function syncStatus() {
   if (!c) return '';
   const waiting = outbox.count(c.sid);
   if (waiting) return `${waiting} to send`;
-  return streamUp ? 'Live' : 'Offline';
+  return streamUp ? 'Live' : streamSeen ? 'Offline' : 'Connecting';
 }
 function updateSyncBadge() {
   const el = document.getElementById('sync');
@@ -419,6 +455,7 @@ function leaveShared() {
   stream?.close();
   stream = null;
   streamUp = false;
+  streamSeen = false;
 }
 
 function authLost(message = 'Please sign in again.') {
@@ -473,8 +510,10 @@ async function joinGroup(code) {
     const res = await account.call('POST', '/groups/join', { code });
     acctUi.pendingJoin = null;
     account.setGroups([...account.groups.filter((g) => g.id !== res.group.id), res.group]);
+    state.screen = 'account';
+    acctUi.error = false;
+    acctUi.message = `You joined ${res.group.name}. Pick who you are under "You play as".`;
     switchGroup(res.group.id);
-    toast(`You joined ${res.group.name}`);
   } catch (err) {
     acctUi.pendingJoin = null;
     acctUi.message = err.message;
@@ -595,7 +634,7 @@ function connectLive() {
     token: account.token,
     onEvent: onLiveEvent,
     onOpen: () => { flushScores(); resync(); },
-    onStatus: (up) => { streamUp = up; updateSyncBadge(); },
+    onStatus: (up) => { streamUp = up; streamSeen = true; updateSyncBadge(); },
     onFatal: (status) => {
       if (status === 401) authLost();
       else sessionEnded(status === 409 ? undefined : 'This shared session is no longer available.');
@@ -806,7 +845,70 @@ async function ownerCall(method, path, body, after) {
   }
 }
 
+// Renaming keeps the player's id, so their history and stats stay in one row.
+async function renamePlayer(key) {
+  const row = lib.roster.find((r) => r.key === key);
+  if (!row) return;
+  if (isLocked(row)) { toast('Only that member or the group owner can rename this player.'); return; }
+  const typed = prompt(`New name for ${row.name}`, row.name);
+  const name = (typed || '').trim().replace(/\s+/g, ' ').slice(0, 24);
+  if (!name || name === row.name) return;
+  const newKey = keyOf(name);
+  if (newKey !== row.key && lib.roster.some((r) => r.key === newKey)) { toast('Another saved player already has that name.'); return; }
+  const fixSetup = () => { for (const p of state.setup.players) if (keyOf(p.name) === key) p.name = name; save(state); };
+  if (account.active) {
+    try {
+      const res = await account.call('PUT', `/groups/${account.group.id}/roster/${row.id}`, { name });
+      lib.roster = res.roster;
+      persistLib();
+      fixSetup();
+      await refreshGroup();
+      render(true);
+    } catch (err) { cloudError(err, 'The player was not renamed.'); }
+    return;
+  }
+  if (!row.id) row.id = localId();
+  if (newKey !== row.key) {
+    for (const s of lib.history) for (const p of s.players) if (!p.pid && p.key === row.key) p.pid = row.id;
+    row.aliases = [...new Set([...(row.aliases || []).filter((a) => a !== newKey), row.key])];
+  }
+  row.key = newKey;
+  row.name = name;
+  persistLib();
+  fixSetup();
+  render(true);
+}
+
+async function linkPlayer(pid, userId) {
+  try {
+    const res = await account.call('PUT', `/groups/${account.group.id}/roster/${pid}/link`, { userId });
+    lib.roster = res.roster;
+    persistLib();
+    acctUi.message = '';
+    await refreshGroup();
+    render(true);
+  } catch (err) {
+    cloudError(err);
+    refreshGroup().then(() => render(true));
+  }
+}
+
 const cloudActions = {
+  'link-me'(el) {
+    const row = lib.roster.find((r) => r.id === el.dataset.pid);
+    if (!row) return;
+    linkPlayer(row.id, row.userId === account.user.id ? null : account.user.id);
+  },
+  async 'link-new'() {
+    const name = account.user.name.slice(0, 24);
+    try {
+      const res = await account.call('PUT', `/groups/${account.group.id}/roster`, { players: [{ name, rating: null, keep: true }] });
+      const row = res.roster.find((r) => r.key === keyOf(name));
+      if (!row) return;
+      if (row.userId && row.userId !== account.user.id) { toast('A player with your name is already linked to another member.'); return; }
+      await linkPlayer(row.id, account.user.id);
+    } catch (err) { cloudError(err); }
+  },
   'acct-mode'(el) { acctUi.mode = el.dataset.mode; acctUi.message = ''; render(true); },
   'acct-login'(form) {
     const v = formValues(form);
@@ -886,7 +988,7 @@ const cloudActions = {
         await account.call('PUT', `/groups/${gid}/roster`, { players: localLib.roster.map((r) => ({ name: r.name, rating: r.rating ?? null, keep: true })) });
       }
       let added = 0;
-      if (localLib.history.length) added = (await account.call('POST', `/groups/${gid}/history`, { records: localLib.history })).added;
+      if (localLib.history.length) added = (await account.call('POST', `/groups/${gid}/history`, { records: localLib.history.map((h) => ({ ...h, players: h.players.map(({ pid, ...p }) => p) })) })).added;
       localStorage.setItem(`padel-uploaded-${gid}`, '1');
       acctUi.busy = false;
       acctUi.error = false;
@@ -993,10 +1095,11 @@ const actions = {
   'save-form'() {
     const form = liveForm(state.plan);
     rememberPlayers(state.plan.players, true);
-    for (const r of form.flagged) setRosterRating(keyOf(r.name), r.suggested);
+    const done = form.flagged.filter((r) => setRosterRating(keyOf(r.name), r.suggested));
+    const skipped = form.flagged.length - done.length;
     persistLib();
     save(state);
-    toast(`Saved ratings updated for ${form.flagged.map((r) => r.name).join(', ')}`);
+    toast(`${done.length ? `Saved ratings updated for ${done.map((r) => r.name).join(', ')}.` : 'No ratings changed.'}${skipped ? ` ${skipped} linked to other members ${skipped === 1 ? 'was' : 'were'} skipped.` : ''}`);
   },
   'roster-toggle'(el) {
     const s = state.setup;
@@ -1016,17 +1119,21 @@ const actions = {
     commit(true);
   },
   'roster-edit'() { rosterEditing = !rosterEditing; render(true); },
+  'roster-rename'(el) { renamePlayer(el.dataset.key); },
   'roster-remove'(el) {
+    const gone = lib.roster.find((r) => r.key === el.dataset.key);
+    if (isLocked(gone)) { toast('Only that member or the group owner can remove this player.'); return; }
+    if (!confirm(`Forget ${gone?.name}? Past results stay in History.`)) return;
     lib.roster = lib.roster.filter((r) => r.key !== el.dataset.key);
     persistLib();
     pushRoster({ remove: [el.dataset.key] });
     if (!lib.roster.length) rosterEditing = false;
     render(true);
   },
-  'open-history'() { state.screen = 'history'; historyPick = null; render(); },
-  'close-history'() { state.screen = state.plan ? (state.plan.startedAt ? 'play' : 'plan') : 'setup'; commit(); },
-  'open-account'() { state.screen = 'account'; acctUi.message = ''; acctUi.tempPassword = null; commit(); refreshGroup(); },
-  'close-account'() { state.screen = state.plan ? (state.plan.startedAt ? 'play' : 'plan') : 'setup'; commit(); },
+  'open-history'() { backTo = state.screen; state.screen = 'history'; historyPick = null; render(); },
+  'close-history'() { goBack(); },
+  'open-account'() { backTo = state.screen; state.screen = 'account'; acctUi.message = ''; acctUi.tempPassword = null; commit(); refreshGroup(); },
+  'close-account'() { goBack(); },
   'pick-player'(el) { historyPick = historyPick === el.dataset.key ? null : el.dataset.key; render(true); },
   'delete-session'(el) {
     if (!confirm(account.active ? 'Delete this session from the group history, for everyone?' : 'Delete this session from History?')) return;
@@ -1048,14 +1155,16 @@ const actions = {
   },
   'apply-history-form'() {
     const rows = historyForm(lib);
+    const done = [];
     for (const r of rows) {
       if (!lib.roster.some((x) => x.key === r.key)) lib.roster.push({ key: r.key, name: r.name, rating: r.suggested });
-      setRosterRating(r.key, r.suggested);
+      if (setRosterRating(r.key, r.suggested)) done.push(r);
     }
+    const skipped = rows.length - done.length;
     persistLib();
     save(state);
     render(true);
-    toast(`Saved ratings updated for ${rows.map((r) => r.name).join(', ')}`);
+    toast(`${done.length ? `Saved ratings updated for ${done.map((r) => r.name).join(', ')}.` : 'No ratings changed.'}${skipped ? ` ${skipped} linked to other members ${skipped === 1 ? 'was' : 'were'} skipped.` : ''}`);
   },
   async 'share-text'() {
     const text = shareText(state.plan);
@@ -1106,6 +1215,13 @@ root.addEventListener('input', (e) => {
 
 root.addEventListener('change', (e) => {
   const el = e.target;
+  if (el.dataset.linkUser) {
+    // Owner assigns a member to a saved player; "Not linked" clears their current one.
+    const current = lib.roster.find((r) => r.userId === el.dataset.linkUser);
+    if (el.value) linkPlayer(el.value, el.dataset.linkUser);
+    else if (current) linkPlayer(current.id, null);
+    return;
+  }
   const key = el.dataset.setup;
   if (!key) return;
   const s = state.setup;

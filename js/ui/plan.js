@@ -109,7 +109,7 @@ export function planView(state, view) {
       <button class="ghost" data-action="reshuffle">Reshuffle</button>
     </div>
     ${roundsView(plan.rounds, {
-      editable: false, showRatings: rated, showFairStops: g.sitOut > 0, rotationAt: rotation?.completeAt,
+      editable: false, showRatings: rated, showFairStops: g.sitOut > 0, rotationAt: rotation?.completeAt, me: view.me,
       format: f, players: plan.players, multiCourt: g.usableCourts > 1,
     })}
     <p class="hint pad">${rated ? 'The small number under each pair is its combined rating. ' : ''}${g.sitOut > 0 ? `Stop only at a fair stopping point and everyone has played the same number of ${word}.` : ''}</p>

@@ -30,6 +30,29 @@ export function timeLeft(plan, now = Date.now()) {
   };
 }
 
+// One line for the signed-in member: where they are right now.
+export function meText(plan, me) {
+  if (!me) return '';
+  const names = new Map(plan.players.map((p) => [p.id, p.name]));
+  const n = (id) => names.get(id) ?? '?';
+  const cur = currentRoundIndex(plan.rounds);
+  const find = (from) => {
+    for (let i = from; i < plan.rounds.length; i++) {
+      for (const m of plan.rounds[i].matches) {
+        const mine = m.a.includes(me) ? m.a : m.b.includes(me) ? m.b : null;
+        if (mine) return { i, partner: mine.find((id) => id !== me), opp: mine === m.a ? m.b : m.a };
+      }
+    }
+    return null;
+  };
+  if (cur >= plan.rounds.length) return '';
+  const next = find(cur);
+  if (!next) return 'You have no more matches in this plan.';
+  const who = `with ${n(next.partner)} against ${n(next.opp[0])} and ${n(next.opp[1])}`;
+  if (next.i === cur) return `You are on now, ${who}.`;
+  return `You sit out this round. Back in round ${next.i + 1}, ${who}.`;
+}
+
 export function progressText(plan) {
   const cur = currentRoundIndex(plan.rounds);
   const total = plan.rounds.length;
@@ -42,13 +65,13 @@ function tabs(active) {
   return `<nav class="tabs" role="tablist">${item('rounds', 'Rounds')}${item('table', 'Table')}${item('adjust', 'Adjust')}${item('info', 'Info')}</nav>`;
 }
 
-export function tableView(plan, format, withCheck = true) {
+export function tableView(plan, format, withCheck = true, me = null) {
   const lb = leaderboard(plan.players, plan.rounds);
   const any = lb.rows.some((r) => r.played > 0);
   if (!any) return '<section class="card"><p class="empty">No scores yet. Enter the first result in the Rounds tab.</p></section>';
   const check = !withCheck || plan.cfg.rated === false ? '' : formCard(plan);
   const unit = format.kind === 'americano' ? 'Pts' : 'Games';
-  const rows = lb.rows.map((r) => `<tr class="${r.active ? '' : 'left'}">
+  const rows = lb.rows.map((r) => `<tr class="${r.active ? '' : 'left'}${r.id === me ? ' me' : ''}">
       <td>${r.rank ?? '-'}</td>
       <th scope="row">${esc(r.name)}${r.active ? '' : ' <small>left</small>'}</th>
       <td>${r.played}</td>
@@ -184,7 +207,7 @@ export function playView(state, view, adjust) {
     const rotationAt = rated ? undefined : rotationCard(active, plan.rounds).completeAt;
     body = `<div class="banner" id="formBanner">${formBanner(plan)}</div>`;
     body += total
-      ? roundsView(plan.rounds, { editable: true, showRatings: false, showFairStops: sitOut, format, players: plan.players, multiCourt, rotationAt })
+      ? roundsView(plan.rounds, { editable: true, showRatings: false, showFairStops: sitOut, format, players: plan.players, multiCourt, rotationAt, me: view.me })
       : '<section class="card"><p class="empty">No rounds left. Use Adjust to plan more.</p></section>';
     if (total) {
       body += `<p class="hint pad">${format.kind === 'americano'
@@ -192,7 +215,7 @@ export function playView(state, view, adjust) {
         : `Enter games won by each pair. First to ${format.target} wins.`}</p>`;
     }
   }
-  if (tab === 'table') body = tableView(plan, format);
+  if (tab === 'table') body = tableView(plan, format, true, view.me);
   if (tab === 'adjust') body = adjustView(plan, format, adjust);
   if (tab === 'info') body = infoView(plan, format, view);
 
@@ -208,6 +231,7 @@ export function playView(state, view, adjust) {
     </span>
   </header>
   <div class="meter" aria-hidden="true"><i id="meter" style="width:${total ? (done / total) * 100 : 0}%"></i></div>
+  ${view.me ? `<p class="meline" id="meline">${esc(meText(plan, view.me))}</p>` : ''}
   ${tabs(tab)}
   <div class="tabbody">${body}</div>`;
 }

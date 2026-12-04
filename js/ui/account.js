@@ -46,8 +46,22 @@ function groupCard(acct, ui) {
   const d = ui.detail && ui.detail.group.id === g.id ? ui.detail : null;
   if (!d) return `<section class="card"><h3>${esc(g.name)}</h3><p class="hint">${ui.offline ? 'No connection. Showing what this phone has saved.' : 'Loading...'}</p></section>`;
   const owner = d.group.role === 'owner';
-  const members = d.members.map((m) => `<div class="arow${owner && !m.you ? ' member' : ''}">
-      <span>${esc(m.name)}${m.you ? ' <small>you</small>' : ''}${m.role === 'owner' ? ' <small>owner</small>' : ''}${m.email ? `<br><small class="mail">${esc(m.email)}</small>` : ''}</span>
+  const roster = [...d.roster].sort((a, b) => a.name.localeCompare(b.name));
+  const playerName = (id) => roster.find((r) => r.id === id)?.name;
+  const mine = roster.find((r) => r.userId === acct.user.id) || null;
+  const myKey = acct.user.name.trim().replace(/\s+/g, ' ').toLowerCase();
+  const pickable = roster.filter((r) => !r.userId || r.userId === acct.user.id);
+  const meChips = pickable.map((r) => `<button class="chip${r === mine ? ' on' : !mine && r.key === myKey ? ' suggest' : ''}" data-action="link-me" data-pid="${esc(r.id)}" aria-pressed="${r === mine}">${esc(r.name)}</button>`).join('');
+  const playsAs = (m) => {
+    if (owner) {
+      const options = [`<option value="">Not linked</option>`, ...roster.map((r) => `<option value="${esc(r.id)}"${r.id === m.playerId ? ' selected' : ''}>${esc(r.name)}${r.userId && r.userId !== m.id ? ' (linked)' : ''}</option>`)].join('');
+      return `<label class="playsas">Plays as <select data-link-user="${esc(m.id)}" aria-label="Player for ${esc(m.name)}">${options}</select></label>`;
+    }
+    return m.playerId ? `<br><small class="mail">plays as ${esc(playerName(m.playerId) || '?')}</small>` : '';
+  };
+  const members = d.members.map((m) => `<div class="arow${owner ? ' member' : ''}">
+      <span>${esc(m.name)}${m.you ? ' <small>you</small>' : ''}${m.role === 'owner' ? ' <small>owner</small>' : ''}${m.email ? `<br><small class="mail">${esc(m.email)}</small>` : ''}${owner ? '' : playsAs(m)}</span>
+      ${owner ? playsAs(m) : ''}
       ${owner && !m.you ? `<span class="btns">
         <button class="ghost small" data-action="member-reset" data-uid="${esc(m.id)}" data-name="${esc(m.name)}">New password</button>
         <button class="ghost small danger" data-action="member-remove" data-uid="${esc(m.id)}" data-name="${esc(m.name)}">Remove</button>
@@ -64,6 +78,12 @@ function groupCard(acct, ui) {
     </div>
     <p class="hint">Anyone who opens the invite link and signs in joins this group and can enter scores.${owner ? ' <button class="link light" data-action="renew-invite">Make a new code</button> if the link got into the wrong hands.' : ''}</p>
     ${ui.tempPassword ? `<p class="notice" role="status">Temporary password for ${esc(ui.tempPassword.name)}: <b class="mono">${esc(ui.tempPassword.value)}</b><br>Pass it on now. It is not shown again, and their old password and sign-ins no longer work.</p>` : ''}
+    <h3>You play as</h3>
+    ${mine
+      ? `<p class="hint">You are <b>${esc(mine.name)}</b>. Your matches are highlighted, History shows your stats, and only you or the owner can change your saved rating. Tap your name again to unlink.</p>`
+      : `<p class="hint">Pick yourself from the saved players${pickable.some((r) => r.key === myKey) ? ' (the outlined name matches your account)' : ''}. This highlights your matches and gives you your own stats.</p>`}
+    <div class="chips">${meChips}</div>
+    ${mine ? '' : `<button class="ghost wide" data-action="link-new">Add me as a new player: ${esc(acct.user.name)}</button>`}
     <h3>Members</h3>
     ${members}
     <button class="ghost wide danger" data-action="leave-group">Leave this group</button>

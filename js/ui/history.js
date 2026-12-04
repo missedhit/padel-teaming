@@ -1,6 +1,6 @@
 // History screen: all-time table, head-to-head, long-run rating check, past sessions.
 import { FORMATS, shortLabel } from '../engine/timing.js';
-import { aggregate, headToHead, historyMatches } from '../engine/history.js';
+import { aggregate, headToHead, historyMatches, resolveHistory, personalStats } from '../engine/history.js';
 import { fitRatings } from '../engine/ratings.js';
 import { esc, fmtRating, plural } from './util.js';
 import { shiftText } from './form.js';
@@ -10,15 +10,16 @@ const day = (ms) => new Date(ms).toLocaleDateString(undefined, { weekday: 'short
 
 // Long-run suggestions: every recorded match, measured against the saved ratings.
 export function historyForm(lib) {
+  const history = resolveHistory(lib.history, lib.roster);
   const saved = new Map(lib.roster.map((r) => [r.key, r]));
   const last = new Map();
   // Sessions played without ratings store no rating: keep the last known one.
-  for (const s of lib.history) for (const p of s.players) last.set(p.key, { ...p, rating: p.rating ?? last.get(p.key)?.rating ?? null });
+  for (const s of history) for (const p of s.players) last.set(p.key, { ...p, rating: p.rating ?? last.get(p.key)?.rating ?? null });
   const players = [...last.values()].map((p) => ({
     id: p.key, name: saved.get(p.key)?.name || p.name,
     rating: saved.get(p.key)?.rating ?? p.rating,
   })).map((p) => ({ ...p, known: p.rating !== null && p.rating !== undefined, rating: p.rating ?? 3.5 }));
-  const fit = fitRatings(players, historyMatches(lib.history), { minMatches: 6 });
+  const fit = fitRatings(players, historyMatches(history), { minMatches: 6 });
   return players
     .map((p) => ({ ...fit.get(p.id), key: p.id, name: p.name, rating: p.rating }))
     .filter((r) => r.significant && players.find((p) => p.id === r.key).known)
@@ -57,17 +58,36 @@ function sessionView(s) {
   </details>`;
 }
 
-export function historyView(lib, selectedKey) {
-  const table = aggregate(lib.history);
+function myCard(history, meKey) {
+  const me = meKey ? personalStats(history, meKey) : null;
+  if (!me) return '';
+  const stat = (value, label) => `<div class="stat"><b>${value}</b><span>${label}</span></div>`;
+  const partner = me.bestPartner ? `Best with <b>${esc(me.bestPartner.name)}</b> (${me.bestPartner.withWins} of ${me.bestPartner.withPlayed} won).` : '';
+  const rival = me.toughest ? ` Toughest opponent: <b>${esc(me.toughest.name)}</b> (${me.toughest.vsWins} of ${me.toughest.vsPlayed} won).` : '';
+  return `<section class="card mine">
+    <h3>My stats</h3>
+    <div class="stats">
+      ${stat(me.played, 'matches')}
+      ${stat(pct(me.winRate), 'won')}
+      ${stat(pct(me.share), 'share')}
+      ${stat(`${me.sessionWins}/${me.sessions}`, 'sessions won')}
+    </div>
+    ${partner || rival ? `<p class="hint">${partner}${rival}</p>` : '<p class="hint">Partner and opponent highlights appear after a few more matches.</p>'}
+  </section>`;
+}
+
+export function historyView(lib, selectedKey, meKey = null) {
+  const history = resolveHistory(lib.history, lib.roster);
+  const table = aggregate(history);
   const selected = table.find((r) => r.key === selectedKey) || null;
-  const rows = table.map((r, i) => `<tr class="pick${selected?.key === r.key ? ' on' : ''}" data-action="pick-player" data-key="${esc(r.key)}">
-      <td>${i + 1}</td><th scope="row">${esc(r.name)}</th><td>${r.sessions}</td><td>${r.played}</td>
+  const rows = table.map((r, i) => `<tr class="pick${selected?.key === r.key ? ' on' : ''}${r.key === meKey ? ' me' : ''}" data-action="pick-player" data-key="${esc(r.key)}">
+      <td>${i + 1}</td><th scope="row">${esc(r.name)}${r.key === meKey ? ' <small>you</small>' : ''}</th><td>${r.sessions}</td><td>${r.played}</td>
       <td>${pct(r.winRate)}</td><td class="strong">${pct(r.share)}</td>
     </tr>`).join('');
 
   let h2h = '';
   if (selected) {
-    const list = headToHead(lib.history, selected.key).map((r) => `<tr>
+    const list = headToHead(history, selected.key).map((r) => `<tr>
         <th scope="row">${esc(r.name)}</th>
         <td>${r.withPlayed ? `${r.withWins} / ${r.withPlayed}` : '-'}</td>
         <td>${r.vsPlayed ? `${r.vsWins} / ${r.vsPlayed}` : '-'}</td>
@@ -93,7 +113,7 @@ export function historyView(lib, selectedKey) {
       <p class="hint">Compares every recorded result with the saved ratings. Needs at least 6 matches per player.</p>
     </section>` : '';
 
-  const sessions = [...lib.history].sort((a, b) => b.endedAt - a.endedAt).map(sessionView).join('');
+  const sessions = [...history].sort((a, b) => b.endedAt - a.endedAt).map(sessionView).join('');
 
   return `
   <header class="top slim">
@@ -102,6 +122,7 @@ export function historyView(lib, selectedKey) {
     <span></span>
   </header>
   ${lib.history.length ? `
+  ${myCard(history, meKey)}
   <section class="card">
     <h3>All-time table</h3>
     <div class="tablewrap"><table class="data board">
