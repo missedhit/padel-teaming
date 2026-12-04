@@ -5,7 +5,7 @@ import { leaderboard, roundDone } from '../engine/scoring.js';
 import { firstOpenRound } from '../engine/replan.js';
 import { esc, fmtRating, plural } from './util.js';
 import { roundsView, currentRoundIndex } from './rounds.js';
-import { fairnessTable } from './plan.js';
+import { fairnessTable, rotationCard } from './plan.js';
 import { formBanner, formCard } from './form.js';
 
 // Median of real round-to-round gaps. Gaps far from the model are ignored
@@ -46,7 +46,7 @@ function tableView(plan, format) {
   const lb = leaderboard(plan.players, plan.rounds);
   const any = lb.rows.some((r) => r.played > 0);
   if (!any) return '<section class="card"><p class="empty">No scores yet. Enter the first result in the Rounds tab.</p></section>';
-  const check = formCard(plan);
+  const check = plan.cfg.rated === false ? '' : formCard(plan);
   const unit = format.kind === 'americano' ? 'Pts' : 'Games';
   const rows = lb.rows.map((r) => `<tr class="${r.active ? '' : 'left'}">
       <td>${r.rank ?? '-'}</td>
@@ -70,6 +70,7 @@ function tableView(plan, format) {
 }
 
 function adjustView(plan, format, adjust) {
+  const rated = plan.cfg.rated !== false;
   const open = firstOpenRound(plan.rounds);
   const measured = measuredRoundMinutes(plan);
   const model = roundMinutes(format, plan.cfg.pace);
@@ -77,12 +78,12 @@ function adjustView(plan, format, adjust) {
   const playerRows = plan.players.map((p) => {
     const out = adjust.inactive.has(p.id);
     return `<div class="arow${out ? ' out' : ''}">
-      <span>${esc(p.name)} <small>${fmtRating(p.rating)}</small></span>
+      <span>${esc(p.name)}${rated ? ` <small>${fmtRating(p.rating)}</small>` : ''}</span>
       <button class="ghost small" data-action="toggle-active" data-pid="${esc(p.id)}" aria-pressed="${!out}">${out ? 'Left' : 'Playing'}</button>
     </div>`;
   }).join('');
   const added = adjust.added.map((p, i) => `<div class="arow new">
-      <span>${esc(p.name)} <small>${p.guessed ? 'no rating' : fmtRating(p.rating)}</small> <em>joining</em></span>
+      <span>${esc(p.name)}${rated ? ` <small>${p.guessed ? 'no rating' : fmtRating(p.rating)}</small>` : ''} <em>joining</em></span>
       <button class="ghost small" data-action="remove-added" data-index="${i}">Undo</button>
     </div>`).join('');
 
@@ -105,9 +106,9 @@ function adjustView(plan, format, adjust) {
   <section class="card">
     <h3>Players</h3>
     ${playerRows}${added}
-    <div class="addrow">
+    <div class="addrow${rated ? '' : ' norate'}">
       <input type="text" data-adjust="lateName" value="${esc(adjust.lateName)}" placeholder="Late arrival" maxlength="24" autocomplete="off" autocapitalize="words" aria-label="Late arrival name">
-      <input type="text" data-adjust="lateRating" value="${esc(adjust.lateRating)}" placeholder="3.5" inputmode="decimal" maxlength="4" autocomplete="off" aria-label="Late arrival rating">
+      ${rated ? `<input type="text" data-adjust="lateRating" value="${esc(adjust.lateRating)}" placeholder="3.5" inputmode="decimal" maxlength="4" autocomplete="off" aria-label="Late arrival rating">` : ''}
       <button class="ghost" data-action="add-late">Add</button>
     </div>
     <p class="hint">Mark who has left or add who has arrived, then re-plan. A late arrival is eased in: they do not have to play every round to catch up.</p>
@@ -132,7 +133,10 @@ function adjustView(plan, format, adjust) {
 }
 
 function infoView(plan, format, view) {
+  const rated = plan.cfg.rated !== false;
+  const active = plan.players.filter((p) => p.active !== false);
   return `
+  ${rated ? '' : rotationCard(active, plan.rounds, plan.rounds.filter((r) => !r.bonus).length).html}
   <section class="card">
     <h3>How to play</h3>
     <ul>${view.ex.rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
@@ -143,7 +147,7 @@ function infoView(plan, format, view) {
   </section>
   <details class="card">
     <summary>Fairness check</summary>
-    ${fairnessTable(plan.players.filter((p) => p.active !== false), plan.rounds)}
+    ${fairnessTable(active, plan.rounds, rated)}
   </details>
   <section class="card">
     <h3>Share</h3>
@@ -167,9 +171,11 @@ export function playView(state, view, adjust) {
 
   let body = '';
   if (tab === 'rounds') {
+    const rated = plan.cfg.rated !== false;
+    const rotationAt = rated ? undefined : rotationCard(active, plan.rounds).completeAt;
     body = `<div class="banner" id="formBanner">${formBanner(plan)}</div>`;
     body += total
-      ? roundsView(plan.rounds, { editable: true, showRatings: false, showFairStops: sitOut, format, players: plan.players, multiCourt })
+      ? roundsView(plan.rounds, { editable: true, showRatings: false, showFairStops: sitOut, format, players: plan.players, multiCourt, rotationAt })
       : '<section class="card"><p class="empty">No rounds left. Use Adjust to plan more.</p></section>';
     if (total) {
       body += `<p class="hint pad">${format.kind === 'americano'

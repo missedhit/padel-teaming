@@ -15,6 +15,7 @@ export function shareText(plan) {
 
   lines.push(`PADEL PLAN: ${formatLabel(format)}`);
   lines.push(`${active.length} players, ${courts} ${courts === 1 ? 'court' : 'courts'}, ${fmtDuration(plan.cfg.minMinutes)}${plan.cfg.maxMinutes > plan.cfg.minMinutes ? ` to ${fmtDuration(plan.cfg.maxMinutes)}` : ''}`);
+  if (plan.cfg.rated === false) lines.push('Without ratings: partners rotate so everyone plays with everyone.');
   lines.push('');
 
   plan.rounds.forEach((round, i) => {

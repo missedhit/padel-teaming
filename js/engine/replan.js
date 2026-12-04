@@ -2,10 +2,13 @@
 // (someone left, someone arrived, or time is running short).
 import { analyzeGroup } from './analyze.js';
 import { createState, applyRound, generateRounds, markFairStops, weightsFor } from './schedule.js';
+import { buildRotation, searchRotation } from './rotation.js';
 
-export function buildSchedule({ players, courts, kind, coreRounds, bonusRounds, seed }) {
+export function buildSchedule({ players, courts, kind, coreRounds, bonusRounds, seed, rated = true }) {
   const g = analyzeGroup(players, courts);
-  const rounds = generateRounds({
+  const rounds = !rated
+    ? buildRotation({ players, usableCourts: g.usableCourts, count: coreRounds + bonusRounds, seed })
+    : generateRounds({
     players,
     usableCourts: g.usableCourts,
     count: coreRounds + bonusRounds,
@@ -44,7 +47,7 @@ export function joinOffset(player, others, rounds) {
 // players: everyone ever in the session, { id, name, rating, active, offset }.
 // coreFit / totalFit: how many more rounds fit in the minimum / maximum time left.
 // keep: how many rounds from the start are fixed (defaults to everything with a score).
-export function replan({ players, rounds, courts, kind, coreFit, totalFit, seed, keep = firstOpenRound(rounds) }) {
+export function replan({ players, rounds, courts, kind, coreFit, totalFit, seed, keep = firstOpenRound(rounds), rated = true }) {
   keep = Math.max(0, Math.min(rounds.length, keep));
   const kept = rounds.slice(0, keep);
   const active = players.filter((p) => p.active !== false);
@@ -56,7 +59,9 @@ export function replan({ players, rounds, courts, kind, coreFit, totalFit, seed,
 
   const state = createState(active);
   kept.forEach((r) => applyRound(state, r));
-  const fresh = generateRounds({
+  const fresh = !rated
+    ? searchRotation({ players: active, usableCourts: g.usableCourts, count: totalFit, seed, base: state, attempts: g.usableCourts >= 3 ? 12 : 40 }).rounds
+    : generateRounds({
     players: active,
     usableCourts: g.usableCourts,
     count: totalFit,

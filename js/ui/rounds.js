@@ -50,6 +50,9 @@ export function roundsView(rounds, opts) {
     const sit = round.sit.length
       ? `<div class="sit"><span>Sitting out</span> ${round.sit.map(name).join(', ')}</div>`
       : '';
+    const rotation = opts.rotationAt === i + 1
+      ? '<div class="fairstop rot"><span>Full rotation: everyone has partnered everyone</span></div>'
+      : '';
     const fair = round.fairStop && opts.showFairStops
       ? '<div class="fairstop"><span>Fair stopping point: everyone level</span></div>'
       : '';
@@ -63,6 +66,6 @@ export function roundsView(rounds, opts) {
         </span>
       </header>
       ${matches}${sit}
-    </article>${fair}`;
+    </article>${rotation}${fair}`;
   }).join('');
 }

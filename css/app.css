@@ -173,6 +173,14 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
 .pnum { color: var(--muted); font-size: 0.85rem; text-align: center; font-variant-numeric: tabular-nums; }
 .prating { text-align: center; padding-left: 4px !important; padding-right: 4px !important; }
 
+/* ---------- segmented switch ---------- */
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--surface-2); padding: 4px; border-radius: 14px; }
+.seg button { min-height: 44px; border: 0; border-radius: 10px; background: none; font-weight: 600; color: var(--muted); }
+.seg button.on { background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
+.norate .phead, .norate .prow { grid-template-columns: 22px 1fr 44px; }
+.addrow.norate { grid-template-columns: 1fr auto; }
+.fairstop.rot { color: var(--ink); }
+
 /* ---------- saved players ---------- */
 .label { font-size: 0.86rem; color: var(--muted); font-weight: 500; }
 .link.tight { padding: 0 4px; min-height: 36px; }

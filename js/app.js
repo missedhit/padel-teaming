@@ -78,12 +78,12 @@ function newSeed() {
 // ---------- saved players and history ----------
 
 // keepRatings: only add people who are missing; never overwrite a saved rating.
-function rememberPlayers(players, keepRatings = false) {
+function rememberPlayers(players, keepRatings = false, noRatings = false) {
   for (const p of players) {
     const key = keyOf(p.name);
     if (!key || /^player \d+$/.test(key)) continue;
     const row = lib.roster.find((r) => r.key === key);
-    const rating = p.guessed ? null : p.rating;
+    const rating = p.guessed || noRatings ? null : p.rating;
     if (row) {
       row.name = p.name.replace(/ \(\d+\)$/, '');
       if (rating !== null && !keepRatings) row.rating = rating;
@@ -104,7 +104,7 @@ function archiveSession() {
   const record = state.plan && sessionRecord(state.plan);
   if (!record) return false;
   lib.history.push(record);
-  rememberPlayers(state.plan.players, true);
+  rememberPlayers(state.plan.players, true, state.plan.cfg.rated === false);
   saveLibrary(lib);
   return true;
 }
@@ -113,10 +113,11 @@ function archiveSession() {
 
 function buildPlan(formatId, seed = newSeed()) {
   const s = state.setup;
-  const { players, errors } = normalizePlayers(s.players);
+  const rated = s.rated !== false;
+  const { players, errors } = normalizePlayers(s.players, rated);
   const cfg = {
     minMinutes: s.minMinutes, maxMinutes: Math.max(s.minMinutes, s.maxMinutes),
-    courts: s.courts, pace: s.pace, warmup: s.warmup,
+    courts: s.courts, pace: s.pace, warmup: s.warmup, rated,
   };
   let rec = null;
   if (!errors.length) {
@@ -131,11 +132,11 @@ function buildPlan(formatId, seed = newSeed()) {
     return;
   }
   setupErrors = [];
-  rememberPlayers(players);
+  rememberPlayers(players, !rated, !rated);
   const cand = rec.candidates.find((c) => c.format.id === formatId) || rec.candidates[0];
   const rounds = buildSchedule({
     players, courts: cfg.courts, kind: cand.format.kind,
-    coreRounds: cand.coreRounds, bonusRounds: cand.bonusRounds, seed,
+    coreRounds: cand.coreRounds, bonusRounds: cand.bonusRounds, seed, rated,
   });
   state.plan = {
     formatId: cand.format.id, seed, cfg,
@@ -188,7 +189,7 @@ function applyReplan(fixed = null) {
   const effective = players.map((pl) => ({ ...pl, rating: Math.max(0, Math.min(7, pl.rating + (form[pl.id] || 0))) }));
   const res = replan({
     players: effective, rounds: p.rounds, courts: p.cfg.courts, kind: format.kind,
-    coreFit, totalFit, seed: newSeed(), keep,
+    coreFit, totalFit, seed: newSeed(), keep, rated: p.cfg.rated !== false,
   });
   if (!res.ok) {
     adjust.message = res.error;
@@ -213,7 +214,7 @@ function applyReplan(fixed = null) {
 
 function addLate() {
   const name = adjust.lateName.trim().replace(/\s+/g, ' ');
-  const rating = parseRating(adjust.lateRating);
+  const rating = state.plan.cfg.rated === false ? { value: 3.5 } : parseRating(adjust.lateRating);
   adjust.error = true;
   if (!name) adjust.message = 'Give the late arrival a name.';
   else if (rating.error) adjust.message = 'Rating must be a number from 0 to 7.';
@@ -319,6 +320,7 @@ const actions = {
     commit(true);
   },
   build() { buildPlan(); },
+  rated(el) { state.setup.rated = el.dataset.value === '1'; commit(true); },
   'edit-setup'() { state.screen = 'setup'; commit(); },
   'use-format'(el) { buildPlan(el.dataset.format || undefined, state.plan.seed); },
   reshuffle() { buildPlan(state.plan.formatId); toast('New pairings'); },
@@ -451,7 +453,7 @@ root.addEventListener('input', (e) => {
     const row = state.setup.players.find((p) => p.id === el.closest('.prow').dataset.pid);
     if (row) row[el.dataset.field] = el.value;
     const count = document.getElementById('pcount');
-    if (count) count.textContent = state.setup.players.filter((p) => p.name.trim() !== '' || String(p.rating).trim() !== '').length;
+    if (count) count.textContent = state.setup.players.filter((p) => p.name.trim() !== '' || (state.setup.rated !== false && String(p.rating).trim() !== '')).length;
     save(state);
     return;
   }

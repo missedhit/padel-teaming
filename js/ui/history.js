@@ -12,15 +12,16 @@ const day = (ms) => new Date(ms).toLocaleDateString(undefined, { weekday: 'short
 export function historyForm(lib) {
   const saved = new Map(lib.roster.map((r) => [r.key, r]));
   const last = new Map();
-  for (const s of lib.history) for (const p of s.players) last.set(p.key, p);
+  // Sessions played without ratings store no rating: keep the last known one.
+  for (const s of lib.history) for (const p of s.players) last.set(p.key, { ...p, rating: p.rating ?? last.get(p.key)?.rating ?? null });
   const players = [...last.values()].map((p) => ({
     id: p.key, name: saved.get(p.key)?.name || p.name,
     rating: saved.get(p.key)?.rating ?? p.rating,
-  }));
+  })).map((p) => ({ ...p, known: p.rating !== null && p.rating !== undefined, rating: p.rating ?? 3.5 }));
   const fit = fitRatings(players, historyMatches(lib.history), { minMatches: 6 });
   return players
     .map((p) => ({ ...fit.get(p.id), key: p.id, name: p.name, rating: p.rating }))
-    .filter((r) => r.significant)
+    .filter((r) => r.significant && players.find((p) => p.id === r.key).known)
     .sort((a, b) => Math.abs(b.shift) - Math.abs(a.shift));
 }
 

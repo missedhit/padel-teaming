@@ -23,9 +23,10 @@ export function sessionRecord(plan, now = Date.now()) {
     endedAt: now,
     startedAt: plan.startedAt || now,
     formatId: plan.formatId,
+    rated: plan.cfg?.rated !== false,
     players: plan.players
       .filter((p) => inPlay.has(keyOf(p.name)))
-      .map((p) => ({ key: keyOf(p.name), name: p.name, rating: p.rating })),
+      .map((p) => ({ key: keyOf(p.name), name: p.name, rating: plan.cfg?.rated === false ? null : p.rating })),
     matches,
     byAverage: lb.byAverage,
     standings: lb.rows.filter((r) => r.played).map((r) => ({

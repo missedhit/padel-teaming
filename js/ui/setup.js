@@ -18,17 +18,17 @@ function option(value, label, selected) {
   return `<option value="${value}"${value === selected ? ' selected' : ''}>${label}</option>`;
 }
 
-function rosterView(s, lib, editing) {
+function rosterView(s, lib, editing, rated) {
   if (!lib.roster.length) return '<p class="hint">Players you enter are saved here for next time, so setup becomes a few taps.</p>';
   const here = new Set(s.players.map((p) => keyOf(p.name)).filter(Boolean));
   const chips = [...lib.roster]
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((r) => {
       const on = here.has(r.key);
-      const rating = r.rating === null || r.rating === undefined ? '?' : fmtRating(r.rating);
+      const rating = !rated ? '' : r.rating === null || r.rating === undefined ? '?' : fmtRating(r.rating);
       return editing
-        ? `<button class="chip del" data-action="roster-remove" data-key="${esc(r.key)}" aria-label="Forget ${esc(r.name)}">${esc(r.name)} <small>${rating}</small> <b>&times;</b></button>`
-        : `<button class="chip${on ? ' on' : ''}" data-action="roster-toggle" data-key="${esc(r.key)}" aria-pressed="${on}">${esc(r.name)} <small>${rating}</small></button>`;
+        ? `<button class="chip del" data-action="roster-remove" data-key="${esc(r.key)}" aria-label="Forget ${esc(r.name)}">${esc(r.name)} ${rating ? `<small>${rating}</small>` : ''} <b>&times;</b></button>`
+        : `<button class="chip${on ? ' on' : ''}" data-action="roster-toggle" data-key="${esc(r.key)}" aria-pressed="${on}">${esc(r.name)}${rating ? ` <small>${rating}</small>` : ''}</button>`;
     }).join('');
   return `<div class="split">
       <span class="label">${editing ? 'Tap a name to forget it' : "Who's here today?"}</span>
@@ -39,14 +39,15 @@ function rosterView(s, lib, editing) {
 
 export function setupView(state, errors = [], lib = { roster: [], history: [] }, rosterEditing = false) {
   const s = state.setup;
-  const named = s.players.filter((p) => p.name.trim() !== '' || String(p.rating).trim() !== '').length;
+  const rated = s.rated !== false;
+  const named = s.players.filter((p) => p.name.trim() !== '' || (rated && String(p.rating).trim() !== '')).length;
   const rows = s.players.map((p, i) => `
     <div class="prow" data-pid="${esc(p.id)}">
       <span class="pnum">${i + 1}</span>
       <input class="pname" type="text" data-field="name" value="${esc(p.name)}" placeholder="Name"
         autocomplete="off" autocapitalize="words" enterkeyhint="next" maxlength="24" aria-label="Player ${i + 1} name">
-      <input class="prating" type="text" data-field="rating" value="${esc(p.rating)}" placeholder="3.5"
-        inputmode="decimal" autocomplete="off" enterkeyhint="next" maxlength="4" aria-label="Player ${i + 1} rating">
+      ${rated ? `<input class="prating" type="text" data-field="rating" value="${esc(p.rating)}" placeholder="3.5"
+        inputmode="decimal" autocomplete="off" enterkeyhint="next" maxlength="4" aria-label="Player ${i + 1} rating">` : ''}
       <button class="icon" data-action="remove-player" aria-label="Remove player ${i + 1}"${s.players.length <= 1 ? ' disabled' : ''}>&times;</button>
     </div>`).join('');
 
@@ -84,15 +85,26 @@ export function setupView(state, errors = [], lib = { roster: [], history: [] },
   </section>
 
   <section class="card">
+    <h2>Pairings</h2>
+    <div class="seg" role="group" aria-label="Use ratings">
+      <button data-action="rated" data-value="1" aria-pressed="${rated}" class="${rated ? 'on' : ''}">With ratings</button>
+      <button data-action="rated" data-value="0" aria-pressed="${!rated}" class="${rated ? '' : 'on'}">Without ratings</button>
+    </div>
+    <p class="hint">${rated
+      ? 'Pairs are balanced by level, so matches stay close even when the group is mixed.'
+      : 'Classic rotation: everyone partners everyone at least once. Levels are ignored.'}</p>
+  </section>
+
+  <section class="card${rated ? '' : ' norate'}">
     <div class="split">
       <h2>Players</h2>
       <span class="pill" id="pcount">${named}</span>
     </div>
-    ${rosterView(s, lib, rosterEditing)}
-    <div class="phead"><span></span><span>Name</span><span>Rating</span><span></span></div>
+    ${rosterView(s, lib, rosterEditing, rated)}
+    <div class="phead"><span></span><span>Name</span>${rated ? '<span>Rating</span>' : ''}<span></span></div>
     <div id="players">${rows}</div>
     <button class="ghost wide" data-action="add-player"${s.players.length >= MAX_PLAYERS ? ' disabled' : ''}>+ Add player</button>
-    <p class="hint">Rating is the Playtomic level, 0 to 7 (for example 2.5 or 3.75). Leave it blank if you do not know it.</p>
+    ${rated ? '<p class="hint">Rating is the Playtomic level, 0 to 7 (for example 2.5 or 3.75). Leave it blank if you do not know it.</p>' : ''}
   </section>
 
   <details class="card">
@@ -128,15 +140,16 @@ export function parseRating(text) {
 }
 
 // Turns the raw form rows into clean players, or a list of problems.
-export function normalizePlayers(rows) {
+export function normalizePlayers(rows, rated = true) {
   const errors = [];
   const used = rows
     .map((row, i) => ({ row, i }))
-    .filter(({ row }) => row.name.trim() !== '' || String(row.rating).trim() !== '');
+    .filter(({ row }) => row.name.trim() !== '' || (rated && String(row.rating).trim() !== ''));
   const players = [];
   const seen = new Map();
   for (const { row, i } of used) {
-    const rating = parseRating(row.rating);
+    // Without ratings everyone counts as the same level.
+    const rating = rated ? parseRating(row.rating) : { value: 3.5 };
     let name = row.name.trim().replace(/\s+/g, ' ') || `Player ${i + 1}`;
     if (rating.error) errors.push(`${name}: rating must be a number from 0 to 7.`);
     const key = name.toLowerCase();

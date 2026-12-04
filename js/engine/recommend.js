@@ -1,6 +1,7 @@
 // Chooses the format. Every candidate is scored on the same factors, and the
 // explanation shown to the players is generated from those same numbers.
 import { analyzeGroup } from './analyze.js';
+import { rotationRounds } from './rotation.js';
 import { FORMATS, roundMinutes, worstRoundMinutes, formatLabel, shortLabel, matchWord } from './timing.js';
 
 const WAIT_TARGET_MIN = 15;
@@ -65,11 +66,19 @@ function evaluate(format, g, cfg) {
     if ((worst - rm) * coreRounds > availMax - coreRounds * rm) parts.risk -= 8; // may overrun
   }
   if (parts.repeats > 0) parts.repeats = 0;
+
+  // Without ratings the goal is a full rotation: everyone partners everyone at least once.
+  const rotation = cfg.rated === false ? rotationRounds(g.n, g.usableCourts) : null;
+  const fullInCore = rotation !== null && coreRounds >= rotation;
+  const fullWithBonus = rotation !== null && totalRounds >= rotation;
+  if (rotation !== null) {
+    parts.rotation = fullInCore ? 30 : fullWithBonus ? 15 : -40 * (1 - Math.min(1, partnerships(totalRounds) / g.pairsTotal));
+  }
   const score = coreRounds < 1 ? -Infinity : Object.values(parts).reduce((s, x) => s + x, 0);
 
   return {
     format, roundMin: rm, worstMin: worst, coreRounds, bonusRounds, totalRounds,
-    equal, equalWithBonus, coverage, waitMin, util,
+    equal, equalWithBonus, coverage, waitMin, util, rotation, fullInCore, fullWithBonus,
     matchesCore: perPlayer(coreRounds), matchesTotal: perPlayer(totalRounds),
     sitsCore: coreRounds - perPlayer(coreRounds),
     partnershipsCore: Math.min(g.pairsTotal, partnerships(coreRounds)),
@@ -93,16 +102,33 @@ function whyNot(c, g) {
   if (f.kind === 'race' && g.usableCourts > 1) bits.push('courts would finish at different times');
   if (c.parts.spread < -4) bits.push('with this rating gap a full set between uneven pairs is one-sided for a long time');
   if (c.parts.fewMatches < 0) bits.push(`each player would get only ~${fmt(Math.round(c.matchesCore * 10) / 10)} ${matchWord(f, 2)}`);
-  if (c.coverage < 0.75) bits.push(`only ${c.partnershipsCore} of ${g.pairsTotal} possible partnerships get played`);
+  if (c.rotation !== null && !c.fullWithBonus) bits.push(`a full rotation needs ${c.rotation} rounds and only ${c.totalRounds} fit`);
+  else if (c.coverage < 0.75) bits.push(`only ${c.partnershipsCore} of ${g.pairsTotal} possible partnerships get played`);
   if (c.parts.util < -6) bits.push(`about ${mins((1 - c.util) * 100)}% of your time would go unused`);
   if (f.kind === 'americano' && !bits.length) bits.push('with nobody waiting and close ratings, real sets give a more satisfying contest than point races');
   if (!bits.length) bits.push('it scored slightly lower on variety and use of time');
   return `Why not ${shortLabel(f).toLowerCase()}: ${bits.slice(0, 3).join('; ')}.`;
 }
 
-function buildReasons(chosen, g, candidates) {
+function rotationReasons(chosen, g) {
+  const out = ['Ratings are off, so pairs are not balanced by level. The plan is a classic rotation: everyone partners everyone at least once.'];
+  const per = g.usableCourts * 2;
+  const need = `With ${g.n} players on ${plural(g.usableCourts, 'court', 'courts')} that takes ${plural(chosen.rotation, 'round', 'rounds')} (${g.pairsTotal} partnerships, ${per} per round).`;
+  if (chosen.fullInCore) {
+    const spare = chosen.coreRounds - chosen.rotation;
+    out.push(`${need} It is complete after round ${chosen.rotation}${spare > 0 ? `; the remaining ${plural(spare, 'round', 'rounds')} even out playing time and start the rotation again with new opponents` : ''}.`);
+  } else if (chosen.fullWithBonus) {
+    out.push(`${need} The core plan has ${chosen.coreRounds}, so the rotation only completes if you play the bonus rounds.`);
+  } else {
+    out.push(`${need} Only ${chosen.totalRounds} fit in your time even with the bonus rounds, so some pairs never partner. The schedule below lists exactly who.`);
+  }
+  return out;
+}
+
+function buildReasons(chosen, g, candidates, cfg = {}) {
   const f = chosen.format;
-  const out = [];
+  const out = cfg.rated === false ? rotationReasons(chosen, g) : [];
+  const rated = cfg.rated !== false;
   const courts = plural(g.usableCourts, 'court', 'courts');
 
   if (g.sitOut === 0) {
@@ -117,11 +143,13 @@ function buildReasons(chosen, g, candidates) {
     }
     if (g.level === 'wide') {
       out.push(`Ratings run from ${fmt(g.min)} to ${fmt(g.max)}. With rotating partners and individual scoring everyone gets a turn next to the stronger players, and a mismatch costs one short match instead of a whole set.`);
-    } else if (g.sitOut === 0) {
+    } else if (g.sitOut === 0 && rated) {
       out.push(`Point-based matches let you rotate partners often: ${chosen.partnershipsCore} of ${g.pairsTotal} possible partnerships get played.`);
     }
   } else {
-    out.push(`Nobody sits out and ratings are close (${fmt(g.min)} to ${fmt(g.max)}), so real sets will be competitive and an open-ended set leaves no one waiting.`);
+    out.push(rated
+      ? `Nobody sits out and ratings are close (${fmt(g.min)} to ${fmt(g.max)}), so real sets will be competitive and an open-ended set leaves no one waiting.`
+      : 'Nobody sits out, so an open-ended set leaves no one waiting, and three sets is exactly one full rotation of partners.');
   }
 
   const perServe = f.target / 4;
@@ -161,6 +189,9 @@ function buildWarnings(chosen, g, cfg, players) {
   if (cfg.courts > g.usableCourts) out.push(`Only ${plural(g.usableCourts, 'court', 'courts')} can be filled with ${g.n} players, so the rest stay empty.`);
   const guessed = players.filter((p) => p.guessed);
   if (guessed.length) out.push(`No rating given for ${guessed.map((p) => p.name).join(', ')}. The group median was used, so their pairings are a guess.`);
+  if (!chosen.fullWithBonus && chosen.rotation !== null && g.sitOut >= g.slots) {
+    out.push(`A full rotation needs ${chosen.rotation} rounds with this many players on ${plural(g.usableCourts, 'court', 'courts')}. A second court or shorter matches would get you there.`);
+  }
   if (g.level === 'wide') {
     const who = g.outliers.length
       ? g.outliers.map((o) => `${players.find((p) => p.id === o.id)?.name} (${o.dir === 'high' ? 'well above' : 'well below'} the rest)`).join(' and ')
@@ -211,7 +242,7 @@ export function explain(rec, formatId, cfg, players) {
   return {
     chosen,
     title: formatLabel(chosen.format),
-    reasons: buildReasons(chosen, g, rec.candidates.filter((c) => c !== chosen)),
+    reasons: buildReasons(chosen, g, rec.candidates.filter((c) => c !== chosen), cfg),
     warnings: buildWarnings(chosen, g, cfg, players),
     rules: rulesFor(chosen.format),
     alternatives: rec.candidates.filter((c) => c !== chosen).slice(0, 3),

@@ -28,6 +28,7 @@ function describe(rows) {
 
 // Short prompt shown above the rounds when the remaining schedule could be improved.
 export function formBanner(plan) {
+  if (plan.cfg.rated === false) return '';
   const form = liveForm(plan);
   if (!form.canRebalance) return '';
   const changed = form.pending.filter((r) => r.significant);
