@@ -154,6 +154,8 @@ test('groups: create, join by code, roles, roster, member admin', async () => {
   assert.equal(r.json.roster.find((p) => p.key === 'omar').rating, 3);
   r = await call('PUT', `/groups/${g.id}/roster`, { token: owner.token, body: { players: [{ name: 'Sara', rating: null }], remove: ['omar'] } });
   assert.deepEqual(r.json.roster.map((p) => [p.key, p.rating]), [['sara', 3.5]]);
+  assert.match(r.json.roster[0].id, /^[0-9a-f-]{36}$/);
+  assert.equal(r.json.roster[0].userId, null);
   assert.equal((await call('PUT', `/groups/${g.id}/roster`, { token: owner.token, body: { players: [{ name: 'X', rating: 9 }] } })).status, 400);
   assert.equal((await call('PUT', `/groups/${g.id}/roster`, { token: outsider.token, body: { players: [] } })).status, 403);
 
@@ -304,4 +306,64 @@ test('two phones scoring different matches at the same moment both land', async 
   const now = (await call('GET', `/sessions/${s.id}`, { token: a.token })).json.session;
   assert.deepEqual(now.doc.rounds[0].matches.map((m) => m.score), [[9, 7], [4, 12]]);
   assert.equal(now.rev, 3);
+});
+
+test('players linked to accounts: claim, owner override, rating lock, rename keeps history', async () => {
+  const owner = await account('Owner');
+  const sara = await account('Sara');
+  const omar = await account('Omar');
+  const g = (await call('POST', '/groups', { token: owner.token, body: { name: 'Links' } })).json.group;
+  const code = (await call('GET', `/groups/${g.id}`, { token: owner.token })).json.group.inviteCode;
+  for (const m of [sara, omar]) await call('POST', '/groups/join', { token: m.token, body: { code } });
+  const base = `/groups/${g.id}/roster`;
+  let roster = (await call('PUT', base, { token: owner.token, body: { players: [{ name: 'Sara', rating: 3.5 }, { name: 'Omar', rating: 3 }, { name: 'Guest', rating: 2 }] } })).json.roster;
+  const id = (key) => roster.find((p) => p.key === key).id;
+  const of = (r, key) => r.json.roster.find((p) => p.key === key);
+
+  // self-claim
+  let r = await call('PUT', `${base}/${id('sara')}/link`, { token: sara.token, body: { userId: sara.id } });
+  assert.equal(of(r, 'sara').userId, sara.id);
+  // someone else cannot take a claimed player, or link a third person
+  assert.equal((await call('PUT', `${base}/${id('sara')}/link`, { token: omar.token, body: { userId: omar.id } })).status, 409);
+  assert.equal((await call('PUT', `${base}/${id('guest')}/link`, { token: omar.token, body: { userId: sara.id } })).status, 403);
+  assert.equal((await call('PUT', `${base}/${id('sara')}/link`, { token: omar.token, body: { userId: null } })).status, 403);
+  // one player per member: claiming another moves the link
+  r = await call('PUT', `${base}/${id('guest')}/link`, { token: sara.token, body: { userId: sara.id } });
+  assert.equal(of(r, 'guest').userId, sara.id);
+  assert.equal(of(r, 'sara').userId, null);
+  // owner override, including taking a claimed player for someone else
+  r = await call('PUT', `${base}/${id('sara')}/link`, { token: owner.token, body: { userId: sara.id } });
+  assert.equal(of(r, 'sara').userId, sara.id);
+  assert.equal(of(r, 'guest').userId, null);
+  const outsider = await account('Out');
+  assert.equal((await call('PUT', `${base}/${id('omar')}/link`, { token: owner.token, body: { userId: outsider.id } })).status, 403, 'only members can be linked');
+  assert.equal((await call('PUT', `${base}/${id('omar')}/link`, { token: outsider.token, body: { userId: outsider.id } })).status, 403);
+  const members = (await call('GET', `/groups/${g.id}`, { token: omar.token })).json.members;
+  assert.equal(members.find((m) => m.id === sara.id).playerId, id('sara'));
+
+  // rating lock: another member cannot change it or remove the player; the member and the owner can
+  r = await call('PUT', base, { token: omar.token, body: { players: [{ name: 'Sara', rating: 6 }, { name: 'Guest', rating: 4 }], remove: ['sara'] } });
+  assert.equal(of(r, 'sara').rating, 3.5);
+  assert.equal(of(r, 'guest').rating, 4, 'unlinked players stay editable by anyone');
+  r = await call('PUT', base, { token: sara.token, body: { players: [{ name: 'Sara', rating: 4 }] } });
+  assert.equal(of(r, 'sara').rating, 4);
+  r = await call('PUT', base, { token: owner.token, body: { players: [{ name: 'Sara', rating: 4.25 }] } });
+  assert.equal(of(r, 'sara').rating, 4.25);
+
+  // rename keeps the id, records the old name and stamps past results
+  const rec = { ...record('r1'), players: [{ key: 'sara', name: 'Sara', rating: 3.5 }, { key: 'omar', name: 'Omar', rating: 3 }] };
+  await call('POST', `/groups/${g.id}/history`, { token: owner.token, body: { records: [rec] } });
+  assert.equal((await call('PUT', `${base}/${id('sara')}`, { token: omar.token, body: { name: 'Sara K' } })).status, 403);
+  assert.equal((await call('PUT', `${base}/${id('sara')}`, { token: sara.token, body: { name: 'omar' } })).status, 409);
+  r = await call('PUT', `${base}/${id('sara')}`, { token: sara.token, body: { name: 'Sara K' } });
+  const renamed = r.json.roster.find((p) => p.id === id('sara'));
+  assert.deepEqual([renamed.key, renamed.name, renamed.aliases, renamed.userId], ['sara k', 'Sara K', ['sara'], sara.id]);
+  const hist = (await call('GET', `/groups/${g.id}/history`, { token: omar.token })).json.history;
+  assert.deepEqual(hist[0].players.map((p) => p.pid || null), [id('sara'), null]);
+  assert.equal((await call('PUT', `${base}/not-a-uuid`, { token: owner.token, body: { name: 'X' } })).status, 404);
+
+  // leaving the group clears the link
+  await call('DELETE', `/groups/${g.id}/members/me`, { token: sara.token });
+  roster = (await call('GET', `/groups/${g.id}`, { token: owner.token })).json.roster;
+  assert.equal(roster.find((p) => p.key === 'sara k').userId, null);
 });

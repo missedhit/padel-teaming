@@ -54,3 +54,10 @@ create table if not exists sessions (
 );
 create unique index if not exists sessions_one_live on sessions(group_id) where status = 'live';
 create unique index if not exists sessions_record_id on sessions(group_id, (record->>'id')) where record is not null;
+
+-- Players linked to accounts: a stable id (survives a rename), the linked member, former names.
+alter table roster_players add column if not exists id uuid not null default gen_random_uuid();
+alter table roster_players add column if not exists user_id uuid references users(id) on delete set null;
+alter table roster_players add column if not exists aliases text[] not null default '{}';
+create unique index if not exists roster_players_id on roster_players(id);
+create unique index if not exists roster_players_user on roster_players(group_id, user_id) where user_id is not null;

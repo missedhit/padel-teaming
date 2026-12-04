@@ -134,11 +134,23 @@ export function createApp({ pool, origins = [], limits = {} }) {
        where m.user_id = $1 order by m.joined_at`, [userId]);
     return rows;
   }
+  async function rosterOf(groupId, db = pool) {
+    const { rows } = await db.query(
+      'select id, key, name, rating, user_id, aliases from roster_players where group_id = $1 order by name', [groupId]);
+    return rows.map((r) => ({ id: r.id, key: r.key, name: r.name, rating: r.rating, userId: r.user_id, aliases: r.aliases }));
+  }
+  async function rosterRow(groupId, pid, db = pool) {
+    if (!UUID.test(pid)) throw new HttpError(404, 'Player not found.');
+    const { rows } = await db.query('select * from roster_players where group_id = $1 and id = $2 for update', [groupId, pid]);
+    if (!rows[0]) throw new HttpError(404, 'Player not found.');
+    return rows[0];
+  }
   const sessionOut = (s) => ({ id: s.id, groupId: s.group_id, status: s.status, rev: s.rev, doc: s.doc, shareToken: s.share_token, record: s.record });
 
   // A member leaves (or is deleted): hand the group to the longest-standing member, or remove it if empty.
   async function detach(db, groupId, userId) {
     await db.query('delete from memberships where group_id = $1 and user_id = $2', [groupId, userId]);
+    await db.query('update roster_players set user_id = null where group_id = $1 and user_id = $2', [groupId, userId]);
     const { rows } = await db.query('select user_id, role from memberships where group_id = $1 order by joined_at', [groupId]);
     if (!rows.length) { await db.query('delete from groups where id = $1', [groupId]); return; }
     if (!rows.some((r) => r.role === 'owner')) {
@@ -244,17 +256,18 @@ export function createApp({ pool, origins = [], limits = {} }) {
     const role = await membership(user.id, params.gid);
     const [group, members, roster, live] = await Promise.all([
       q('select id, name, invite_code from groups where id = $1', [params.gid]),
-      q(`select u.id, u.name, u.email, m.role from memberships m join users u on u.id = m.user_id
+      q(`select u.id, u.name, u.email, m.role, rp.id as player_id from memberships m join users u on u.id = m.user_id
+         left join roster_players rp on rp.group_id = m.group_id and rp.user_id = m.user_id
          where m.group_id = $1 order by m.joined_at`, [params.gid]),
-      q('select key, name, rating from roster_players where group_id = $1 order by name', [params.gid]),
+      rosterOf(params.gid),
       q("select id, rev, share_token, created_at from sessions where group_id = $1 and status = 'live'", [params.gid]),
     ]);
     const g = group.rows[0];
     return {
       group: { id: g.id, name: g.name, role, inviteCode: g.invite_code },
       // Emails are only shown to the owner, who needs them to tell accounts apart.
-      members: members.rows.map((m) => ({ id: m.id, name: m.name, role: m.role, you: m.id === user.id, ...(role === 'owner' ? { email: m.email } : {}) })),
-      roster: roster.rows,
+      members: members.rows.map((m) => ({ id: m.id, name: m.name, role: m.role, you: m.id === user.id, playerId: m.player_id, ...(role === 'owner' ? { email: m.email } : {}) })),
+      roster,
       live: live.rows[0] ? { id: live.rows[0].id, rev: live.rows[0].rev, shareToken: live.rows[0].share_token, startedAt: live.rows[0].created_at } : null,
     };
   });
@@ -292,7 +305,7 @@ export function createApp({ pool, origins = [], limits = {} }) {
   });
 
   route('PUT', '/groups/:gid/roster', async ({ user, params, body }) => {
-    await membership(user.id, params.gid);
+    const owner = (await membership(user.id, params.gid)) === 'owner';
     const players = Array.isArray(body.players) ? body.players : [];
     const remove = Array.isArray(body.remove) ? body.remove : [];
     if (players.length > MAX_ROSTER || remove.length > MAX_ROSTER) throw bad('Too many players.');
@@ -302,18 +315,72 @@ export function createApp({ pool, origins = [], limits = {} }) {
         const key = keyOf(name);
         const r = rating(p.rating);
         // keep: add the player if missing, never overwrite a saved rating.
+        // A player linked to a member has their rating changed only by that member or the owner.
         await db.query(
           `insert into roster_players (group_id, key, name, rating) values ($1, $2, $3, $4)
            on conflict (group_id, key) do update set name = excluded.name,
-             rating = case when $5 or excluded.rating is null then roster_players.rating else excluded.rating end`,
-          [params.gid, key, name, r, p.keep === true]);
+             rating = case when $5 or excluded.rating is null
+               or (roster_players.user_id is not null and roster_players.user_id <> $6 and not $7)
+               then roster_players.rating else excluded.rating end`,
+          [params.gid, key, name, r, p.keep === true, user.id, owner]);
       }
-      for (const key of remove) if (typeof key === 'string') await db.query('delete from roster_players where group_id = $1 and key = $2', [params.gid, key]);
+      for (const key of remove) {
+        if (typeof key !== 'string') continue;
+        await db.query(
+          'delete from roster_players where group_id = $1 and key = $2 and (user_id is null or user_id = $3 or $4)',
+          [params.gid, key, user.id, owner]);
+      }
       const count = await db.query('select count(*)::int as n from roster_players where group_id = $1', [params.gid]);
       if (count.rows[0].n > MAX_ROSTER) throw bad('The saved players list is full.');
     });
-    const { rows } = await q('select key, name, rating from roster_players where group_id = $1 order by name', [params.gid]);
-    return { roster: rows };
+    return { roster: await rosterOf(params.gid) };
+  });
+
+  // Rename keeps the player's id, so their history stays in one place.
+  route('PUT', '/groups/:gid/roster/:pid', async ({ user, params, body }) => {
+    const owner = (await membership(user.id, params.gid)) === 'owner';
+    const name = text(body.name, 'Player name', 40);
+    const key = keyOf(name);
+    await tx(async (db) => {
+      const row = await rosterRow(params.gid, params.pid, db);
+      if (row.user_id && row.user_id !== user.id && !owner) throw new HttpError(403, 'Only that member or the group owner can rename this player.');
+      if (key !== row.key) {
+        const clash = await db.query('select 1 from roster_players where group_id = $1 and key = $2', [params.gid, key]);
+        if (clash.rowCount) throw new HttpError(409, 'Another saved player already has that name.');
+      }
+      const aliases = key === row.key ? row.aliases : [...new Set([...row.aliases.filter((a) => a !== key), row.key])];
+      await db.query('update roster_players set key = $1, name = $2, aliases = $3 where id = $4', [key, name, aliases, row.id]);
+      if (key === row.key) return;
+      // Past results recorded under the old name are stamped with the player's id.
+      const past = await db.query("select id, record from sessions where group_id = $1 and record is not null for update", [params.gid]);
+      for (const s of past.rows) {
+        let touched = false;
+        for (const p of s.record.players || []) if (!p.pid && p.key === row.key) { p.pid = row.id; touched = true; }
+        if (touched) await db.query('update sessions set record = $1 where id = $2', [JSON.stringify(s.record), s.id]);
+      }
+    });
+    return { roster: await rosterOf(params.gid) };
+  });
+
+  // A member links themselves to a saved player; the owner can link or unlink anyone.
+  route('PUT', '/groups/:gid/roster/:pid/link', async ({ user, params, body }) => {
+    const owner = (await membership(user.id, params.gid)) === 'owner';
+    const target = body.userId ?? null;
+    if (target !== null && (typeof target !== 'string' || !UUID.test(target))) throw bad('Member not found.');
+    await tx(async (db) => {
+      const row = await rosterRow(params.gid, params.pid, db);
+      if (target === null) {
+        if (row.user_id && row.user_id !== user.id && !owner) throw new HttpError(403, 'Only that member or the group owner can unlink this player.');
+        await db.query('update roster_players set user_id = null where id = $1', [row.id]);
+        return;
+      }
+      if (target !== user.id && !owner) throw new HttpError(403, 'Only the group owner can link other members.');
+      if (target !== user.id) await membership(target, params.gid, db);
+      if (row.user_id && row.user_id !== target && !owner) throw new HttpError(409, 'This player is already linked to another member. Ask the group owner if that is wrong.');
+      await db.query('update roster_players set user_id = null where group_id = $1 and user_id = $2', [params.gid, target]);
+      await db.query('update roster_players set user_id = $1 where id = $2', [target, row.id]);
+    });
+    return { roster: await rosterOf(params.gid) };
   });
 
   // ---------- history ----------
