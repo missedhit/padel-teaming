@@ -181,6 +181,27 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
 .addrow.norate { grid-template-columns: 1fr auto; }
 .fairstop.rot { color: var(--ink); }
 
+/* ---------- account and sharing ---------- */
+.toplinks { display: flex; gap: 10px; align-items: center; min-width: 0; }
+.toplinks .link { max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stack { display: grid; gap: 12px; margin-top: 12px; }
+.mail { color: var(--muted); font-weight: 400; word-break: break-all; white-space: normal; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; user-select: all; }
+.invite { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: var(--surface-2); border-radius: 12px; padding: 10px 12px; }
+.invite small { display: block; color: var(--muted); font-size: 0.75rem; }
+.invite b { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.08em; }
+.arow.member { flex-wrap: wrap; }
+.arow.member > span:first-child { white-space: normal; flex: 1 1 100%; }
+.arow .btns { display: flex; gap: 6px; flex-shrink: 0; }
+.card .split > .ghost { white-space: nowrap; flex-shrink: 0; }
+.card .split > div { min-width: 0; }
+.arow span small { font-weight: 400; color: var(--muted); }
+.pillcol { display: grid; gap: 4px; justify-items: end; }
+.pill.sync, .pill.live { background: var(--accent-soft); }
+.pill.sync.wait { background: var(--warn-bg); color: var(--warn-ink); }
+.tabs.two { grid-template-columns: 1fr 1fr; }
+form.addrow + form.addrow { margin-top: 8px; }
+
 /* ---------- saved players ---------- */
 .label { font-size: 0.86rem; color: var(--muted); font-weight: 500; }
 .link.tight { padding: 0 4px; min-height: 36px; }

@@ -13,24 +13,46 @@ import { liveForm, formBanner } from './ui/form.js';
 import { historyView, historyForm } from './ui/history.js';
 import { sessionRecord, keyOf } from './engine/history.js';
 import { toast, copyText, plural } from './ui/util.js';
+import { account } from './sync/account.js';
+import { request, liveStream } from './sync/api.js';
+import { outbox } from './sync/outbox.js';
+import { accountView } from './ui/account.js';
+import { watchView } from './ui/watch.js';
 
 const root = document.getElementById('app');
 let state = load() || defaultState();
 let setupErrors = [];
 let adjust = null; // unsaved edits on the Adjust tab
-const lib = loadLibrary(); // saved players and past sessions
+const localLib = loadLibrary(); // this phone's own saved players and past sessions
+let lib = localLib; // the library in use: the group's when signed in, otherwise the phone's
+const freshAcctUi = () => ({ mode: 'login', message: '', error: false, busy: false, detail: null, tempPassword: null, offline: false, pendingJoin: null, local: null });
+let acctUi = freshAcctUi();
+let groupLive = null; // the active group's session in progress, if any
+let stream = null; // live updates for the open shared session
+let streamUp = false;
+let watch = null; // read-only view opened from a watch link
+let watchStream = null;
 let rosterEditing = false;
 let historyPick = null;
 
 async function importFromHash() {
+  const special = location.hash.match(/^#(watch|join)=([A-Za-z0-9_-]{6,64})$/);
+  if (special && special[1] === 'watch') { startWatch(special[2]); return; }
+  if (special) {
+    history.replaceState(null, '', location.pathname + location.search);
+    acctUi.pendingJoin = special[2];
+    if (account.signedIn) joinGroup(special[2]); else state.screen = 'account';
+    return;
+  }
   if (!/^#[sz]=/.test(location.hash)) return;
   const shared = await decodeShare(location.hash);
   history.replaceState(null, '', location.pathname + location.search);
   if (!shared) { toast('That link could not be read.'); return; }
   const busy = state.plan && state.plan.rounds.some((r) => r.matches.some((x) => x.score));
   if (busy && !confirm('Open the shared session? It replaces the session saved on this phone.')) return;
+  leaveShared();
   state = shared;
-  if (state.plan) state.plan.tab = 'rounds';
+  if (state.plan) { state.plan.tab = 'rounds'; delete state.plan.cloud; }
   adjust = null;
   save(state);
 }
@@ -38,7 +60,11 @@ async function importFromHash() {
 function planView_() {
   const p = state.plan;
   const rec = recommend(p.basePlayers, p.cfg);
-  return { rec, ex: explain(rec, p.formatId, p.cfg, p.basePlayers) };
+  const c = p.cloud;
+  const cloud = c
+    ? { shared: true, groupName: account.group?.name || 'your group', status: syncStatus() }
+    : account.active && p.startedAt ? { canShare: true, groupName: account.group.name } : null;
+  return { rec, ex: explain(rec, p.formatId, p.cfg, p.basePlayers), cloud };
 }
 
 function freshAdjust() {
@@ -52,9 +78,26 @@ function freshAdjust() {
 
 function render(keepScroll = false) {
   const y = window.scrollY;
+  if (watch) {
+    root.innerHTML = watchView(watch);
+    root.dataset.screen = 'watch';
+    window.scrollTo(0, keepScroll ? y : 0);
+    return;
+  }
   let html = '';
-  if (state.screen !== 'setup' && state.screen !== 'history' && !state.plan) state.screen = 'setup';
-  if (state.screen === 'setup') html = setupView(state, setupErrors, lib, rosterEditing);
+  if (!['setup', 'history', 'account'].includes(state.screen) && !state.plan) state.screen = 'setup';
+  if (state.screen === 'account') {
+    const uploaded = account.active && localStorage.getItem(`padel-uploaded-${account.group.id}`);
+    acctUi.local = uploaded ? null : { roster: localLib.roster.length, history: localLib.history.length };
+    html = accountView(account, acctUi);
+  }
+  if (state.screen === 'setup') {
+    html = setupView(state, setupErrors, lib, rosterEditing, {
+      label: account.signedIn ? account.group?.name || account.user.name : '',
+      groupName: account.group?.name,
+      live: !!groupLive && !state.plan?.cloud,
+    });
+  }
   if (state.screen === 'history') html = historyView(lib, historyPick);
   if (state.screen === 'plan') html = planView(state, planView_());
   if (state.screen === 'play') {
@@ -77,13 +120,32 @@ function newSeed() {
 
 // ---------- saved players and history ----------
 
+const groupLibKey = () => `padel-library-g-${account.group.id}`;
+function useLibrary() {
+  lib = account.active ? loadLibrary(groupLibKey()) : localLib;
+}
+function persistLib() {
+  if (account.active) saveLibrary(lib, groupLibKey()); else saveLibrary(lib);
+}
+
+// Sends a saved-players change to the group. The server's list is the truth.
+function pushRoster(body) {
+  if (!account.active) return;
+  const gid = account.group.id;
+  account.call('PUT', `/groups/${gid}/roster`, body)
+    .then((res) => { if (account.group?.id === gid) { lib.roster = res.roster; persistLib(); } })
+    .catch((err) => cloudError(err, 'That change to the saved players was not shared with the group.'));
+}
+
 // keepRatings: only add people who are missing; never overwrite a saved rating.
 function rememberPlayers(players, keepRatings = false, noRatings = false) {
+  const shared = [];
   for (const p of players) {
     const key = keyOf(p.name);
     if (!key || /^player \d+$/.test(key)) continue;
     const row = lib.roster.find((r) => r.key === key);
     const rating = p.guessed || noRatings ? null : p.rating;
+    if (!/ \(\d+\)$/.test(p.name)) shared.push({ name: p.name, rating, keep: keepRatings });
     if (row) {
       row.name = p.name.replace(/ \(\d+\)$/, '');
       if (rating !== null && !keepRatings) row.rating = rating;
@@ -91,12 +153,13 @@ function rememberPlayers(players, keepRatings = false, noRatings = false) {
       lib.roster.push({ key, name: p.name, rating });
     }
   }
-  saveLibrary(lib);
+  persistLib();
+  if (shared.length) pushRoster({ players: shared });
 }
 
 function setRosterRating(key, rating) {
   const row = lib.roster.find((r) => r.key === key);
-  if (row) row.rating = rating;
+  if (row) { row.rating = rating; pushRoster({ players: [{ name: row.name, rating }] }); }
   for (const p of state.setup.players) if (keyOf(p.name) === key) p.rating = String(rating);
 }
 
@@ -104,8 +167,13 @@ function archiveSession() {
   const record = state.plan && sessionRecord(state.plan);
   if (!record) return false;
   lib.history.push(record);
+  if (account.active) {
+    account.call('POST', `/groups/${account.group.id}/history`, { records: [record] })
+      .then(() => refreshGroup())
+      .catch((err) => cloudError(err, 'This session was saved on this phone but not shared with the group.'));
+  }
   rememberPlayers(state.plan.players, true, state.plan.cfg.rated === false);
-  saveLibrary(lib);
+  persistLib();
   return true;
 }
 
@@ -154,6 +222,7 @@ function buildPlan(formatId, seed = newSeed()) {
 // fixed: { core, total } keeps that many rounds instead of fitting to the time left.
 function applyReplan(fixed = null) {
   const p = state.plan;
+  const before = p.cloud ? JSON.parse(JSON.stringify(p)) : null;
   const format = FORMATS[p.formatId];
   const open = firstOpenRound(p.rounds);
   const keep = Math.min(p.rounds.length, open + (adjust.keepCurrent ? 1 : 0));
@@ -210,6 +279,7 @@ function applyReplan(fixed = null) {
   adjust.message = message;
   commit(true);
   toast(res.added ? 'Remaining rounds re-planned' : 'No rounds left');
+  if (before) pushDoc(before);
 }
 
 function addLate() {
@@ -297,7 +367,556 @@ function onScoreInput(input) {
   else p.doneAt[r] = null;
   save(state);
   refreshProgress();
+  if (p.cloud) {
+    outbox.add({ sid: p.cloud.sid, r, m: j, a: match.a, b: match.b, score: match.score });
+    updateSyncBadge();
+    clearTimeout(flushTimer);
+    flushTimer = setTimeout(flushScores, 600);
+  }
 }
+
+// ---------- accounts, groups and shared sessions ----------
+
+let flushTimer = null;
+let flushing = false;
+let lastRefresh = 0;
+
+const cloudOf = () => state.plan?.cloud || null;
+const docOf = (plan) => { const { tab, cloud, ...doc } = plan; return doc; };
+const sameIds = (x, y) => Array.isArray(x) && Array.isArray(y) && x[0] === y[0] && x[1] === y[1];
+
+// Stable text form: the database does not keep the order of keys.
+function canon(v) {
+  if (Array.isArray(v)) return `[${v.map(canon).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`;
+  return JSON.stringify(v ?? null);
+}
+// Everything about a plan except the scores: if this differs, the schedule itself changed.
+const shapeOf = (p) => canon([p.formatId, p.players, p.form || {}, p.rounds.map((r) => [r.matches.map((m) => [m.a, m.b]), r.sit, !!r.bonus])]);
+
+function syncStatus() {
+  const c = cloudOf();
+  if (!c) return '';
+  const waiting = outbox.count(c.sid);
+  if (waiting) return `${waiting} to send`;
+  return streamUp ? 'Live' : 'Offline';
+}
+function updateSyncBadge() {
+  const el = document.getElementById('sync');
+  if (!el) return;
+  el.textContent = syncStatus();
+  el.classList.toggle('wait', el.textContent !== 'Live');
+}
+
+function softRender() {
+  if (watch || !['setup', 'history', 'account'].includes(state.screen)) return;
+  const a = document.activeElement;
+  if (a && root.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return; // never interrupt typing
+  render(true);
+}
+
+function leaveShared() {
+  stream?.close();
+  stream = null;
+  streamUp = false;
+}
+
+function authLost(message = 'Please sign in again.') {
+  leaveShared();
+  if (state.plan?.cloud) { state.plan = null; state.screen = 'setup'; }
+  account.clear();
+  useLibrary();
+  groupLive = null;
+  acctUi = { ...freshAcctUi(), pendingJoin: acctUi.pendingJoin };
+  adjust = null;
+  save(state);
+  render();
+  if (message) toast(message);
+}
+
+function cloudError(err, offlineText) {
+  if (err?.status === 401) { authLost(); return; }
+  toast(err?.status === 0 ? `No connection. ${offlineText || ''}`.trim() : err?.message || 'Something went wrong.');
+}
+
+// Pulls the signed-in user's groups, and the active group's saved players, history and live session.
+async function refreshGroup() {
+  if (!account.signedIn || watch) return;
+  lastRefresh = Date.now();
+  try {
+    const me = await account.call('GET', '/me');
+    account.data.user = me.user;
+    account.setGroups(me.groups);
+    if (!account.active) { useLibrary(); groupLive = null; acctUi.detail = null; softRender(); return; }
+    const gid = account.group.id;
+    const [d, h] = await Promise.all([
+      account.call('GET', `/groups/${gid}`),
+      account.call('GET', `/groups/${gid}/history`),
+    ]);
+    if (account.group?.id !== gid) return;
+    useLibrary();
+    lib.roster = d.roster;
+    lib.history = h.history;
+    persistLib();
+    acctUi.detail = d;
+    acctUi.offline = false;
+    groupLive = d.live;
+    softRender();
+  } catch (err) {
+    if (err.status === 401) authLost();
+    else { acctUi.offline = true; if (state.screen === 'account') softRender(); }
+  }
+}
+
+async function joinGroup(code) {
+  try {
+    const res = await account.call('POST', '/groups/join', { code });
+    acctUi.pendingJoin = null;
+    account.setGroups([...account.groups.filter((g) => g.id !== res.group.id), res.group]);
+    switchGroup(res.group.id);
+    toast(`You joined ${res.group.name}`);
+  } catch (err) {
+    acctUi.pendingJoin = null;
+    acctUi.message = err.message;
+    acctUi.error = true;
+    if (err.status === 401) authLost(); else render(true);
+  }
+}
+
+function switchGroup(gid) {
+  if (state.plan?.cloud && state.plan.cloud.gid !== gid) { toast('Finish or end the shared session before switching groups.'); return; }
+  account.choose(gid);
+  acctUi.detail = null;
+  acctUi.tempPassword = null;
+  groupLive = null;
+  useLibrary();
+  render(true);
+  refreshGroup();
+}
+
+// Takes the server's version of a session as the open plan.
+function adopt(session, keepTab = false) {
+  const tab = (keepTab && state.plan?.tab) || 'rounds';
+  state.plan = {
+    ...session.doc, tab,
+    cloud: { sid: session.id, rev: session.rev, shareToken: session.shareToken, gid: session.groupId },
+  };
+  if (!Array.isArray(state.plan.doneAt)) state.plan.doneAt = [];
+  // Scores typed on this phone that have not reached the server yet stay on screen.
+  for (const op of outbox.for(session.id)) {
+    const m = state.plan.rounds[op.r]?.matches[op.m];
+    if (m && sameIds(m.a, op.a) && sameIds(m.b, op.b)) m.score = op.score; else outbox.done([op]);
+  }
+  state.screen = 'play';
+  save(state);
+}
+
+// Writes server scores into the open score boxes without touching the one being typed in.
+function patchScores() {
+  if (state.screen !== 'play') return;
+  if ((state.plan.tab || 'rounds') !== 'rounds') {
+    if (state.plan.tab !== 'adjust') render(true);
+    return;
+  }
+  root.querySelectorAll('.match').forEach((el) => {
+    if (el.contains(document.activeElement)) return;
+    const m = state.plan.rounds[Number(el.dataset.round)]?.matches[Number(el.dataset.match)];
+    const a = el.querySelector('[data-score="a"]');
+    const b = el.querySelector('[data-score="b"]');
+    if (!m || !a || !b) return;
+    if (!m.score && el.classList.contains('invalid')) return; // leave a half-typed local entry alone
+    a.value = m.score ? m.score[0] : '';
+    b.value = m.score ? m.score[1] : '';
+    delete a.dataset.auto;
+    delete b.dataset.auto;
+    el.classList.toggle('scored', !!m.score);
+  });
+  refreshProgress();
+  updateSyncBadge();
+}
+
+function mergeRemote(session) {
+  const c = cloudOf();
+  if (!c || c.sid !== session.id) return;
+  if (session.status !== 'live') { sessionEnded(); return; }
+  if (shapeOf(session.doc) !== shapeOf(state.plan)) {
+    adopt(session, true);
+    adjust = null;
+    render(true);
+    toast('The plan was changed by another member');
+    return;
+  }
+  session.doc.rounds.forEach((round, r) => round.matches.forEach((m, j) => {
+    if (!outbox.has(c.sid, r, j)) state.plan.rounds[r].matches[j].score = m.score ?? null;
+  }));
+  state.plan.doneAt = Array.isArray(session.doc.doneAt) ? session.doc.doneAt : [];
+  if (!state.plan.startedAt) state.plan.startedAt = session.doc.startedAt;
+  c.rev = session.rev;
+  save(state);
+  patchScores();
+}
+
+async function resync() {
+  const c = cloudOf();
+  if (!c) return;
+  try {
+    const res = await account.call('GET', `/sessions/${c.sid}`);
+    mergeRemote(res.session);
+  } catch (err) {
+    if (err.status === 401) authLost();
+    else if (err.status === 403 || err.status === 404) sessionEnded('This shared session is no longer available.');
+  }
+}
+
+function onLiveEvent(ev) {
+  const c = cloudOf();
+  if (!c) return;
+  if (ev.type === 'ended') { sessionEnded(); return; }
+  if (ev.rev <= c.rev) return;
+  if (ev.type === 'scores' && ev.rev === c.rev + 1) {
+    for (const op of ev.ops) {
+      const m = state.plan.rounds[op.r]?.matches[op.m];
+      if (m && !outbox.has(c.sid, op.r, op.m)) m.score = op.score;
+    }
+    for (const [r, at] of Object.entries(ev.doneAt || {})) state.plan.doneAt[Number(r)] = at;
+    c.rev = ev.rev;
+    save(state);
+    patchScores();
+    return;
+  }
+  resync();
+}
+
+function connectLive() {
+  leaveShared();
+  const c = cloudOf();
+  if (!c || !account.signedIn) return;
+  stream = liveStream(`/sessions/${c.sid}/events`, {
+    token: account.token,
+    onEvent: onLiveEvent,
+    onOpen: () => { flushScores(); resync(); },
+    onStatus: (up) => { streamUp = up; updateSyncBadge(); },
+    onFatal: (status) => {
+      if (status === 401) authLost();
+      else sessionEnded(status === 409 ? undefined : 'This shared session is no longer available.');
+    },
+  });
+}
+
+// Sends queued scores. Anything that cannot be sent stays queued and is retried.
+async function flushScores() {
+  const c = cloudOf();
+  if (!c || flushing || !account.signedIn) return;
+  const ops = outbox.for(c.sid);
+  if (!ops.length) { updateSyncBadge(); return; }
+  flushing = true;
+  let retry = false;
+  try {
+    const res = await account.call('POST', `/sessions/${c.sid}/scores`, { ops: ops.map(({ sid, ...op }) => op) });
+    outbox.done(ops);
+    const cur = cloudOf();
+    if (cur && cur.sid === c.sid) {
+      const gap = res.rev > cur.rev + 1 || res.results.includes(false);
+      cur.rev = Math.max(cur.rev, res.rev);
+      for (const [r, at] of Object.entries(res.doneAt || {})) state.plan.doneAt[Number(r)] = at;
+      save(state);
+      if (gap) resync();
+    }
+  } catch (err) {
+    if (err.status === 401) authLost();
+    else if (err.status === 409 || err.status === 403 || err.status === 404) { outbox.clear(c.sid); sessionEnded(err.status === 409 ? undefined : 'This shared session is no longer available.'); }
+    else if (err.status === 400 || err.status === 413) outbox.done(ops); // cannot ever be accepted
+    else retry = true;
+  } finally {
+    flushing = false;
+    updateSyncBadge();
+  }
+  const left = cloudOf() ? outbox.count(c.sid) : 0;
+  if (left) { clearTimeout(flushTimer); flushTimer = setTimeout(flushScores, retry ? 5000 : 300); }
+}
+
+// A structural change (re-plan, re-balance) made on this phone. It is shown at once and
+// undone if the server refuses it or cannot be reached.
+async function pushDoc(before) {
+  const c = cloudOf();
+  if (!c) return;
+  const undo = (message) => {
+    if (cloudOf()?.sid !== c.sid) return;
+    state.plan = before;
+    adjust = null;
+    commit(true);
+    toast(message);
+  };
+  await flushScores();
+  if (cloudOf()?.sid !== c.sid) return;
+  if (outbox.count(c.sid)) { undo('No connection. A shared session can only be re-planned while online.'); return; }
+  try {
+    const res = await account.call('PUT', `/sessions/${c.sid}`, { doc: docOf(state.plan), rev: cloudOf().rev });
+    const cur = cloudOf();
+    if (cur && cur.sid === c.sid) { cur.rev = Math.max(cur.rev, res.rev); save(state); }
+  } catch (err) {
+    if (err.status === 401) authLost();
+    else if (err.status === 409 && err.data.session) {
+      adopt(err.data.session, true);
+      adjust = null;
+      render(true);
+      toast('Someone else changed the session first. Their version is loaded.');
+    } else if (err.status === 409) sessionEnded();
+    else undo(err.status === 0 ? 'No connection. A shared session can only be re-planned while online.' : err.message);
+  }
+}
+
+// Shares the session that was just started on this phone with the active group.
+async function goLive(fromStart = false) {
+  if (!account.active || !state.plan || state.plan.cloud) return;
+  const group = account.group;
+  try {
+    const res = await account.call('POST', `/groups/${group.id}/sessions`, { doc: docOf(state.plan) });
+    if (!state.plan || state.plan.cloud) return;
+    adopt(res.session, true);
+    groupLive = null;
+    adjust = null;
+    render(true);
+    connectLive();
+    toast(`Live for ${group.name}`);
+  } catch (err) {
+    if (err.status === 401) { authLost(); return; }
+    if (err.status === 409 && err.data.session) {
+      const scored = state.plan.rounds.some((r) => r.matches.some((m) => m.score));
+      const text = `${group.name} already has a session in progress. Open that one?${scored ? ' The session on this phone will be dropped.' : ''}`;
+      if (confirm(text)) openShared(err.data.session);
+      else toast('This session stays on this phone only');
+      return;
+    }
+    toast(err.status === 0
+      ? `No connection: ${fromStart ? 'started' : 'still'} on this phone only. Share it from the Info tab when you are online.`
+      : err.message);
+  }
+}
+
+function openShared(session) {
+  adopt(session);
+  groupLive = null;
+  adjust = null;
+  render();
+  connectLive();
+}
+
+// The shared session is over (ended by someone, or no longer reachable).
+function sessionEnded(message = 'The session has ended. Results are in History.') {
+  const c = cloudOf();
+  if (!c) return;
+  leaveShared();
+  outbox.clear(c.sid);
+  state.plan = null;
+  state.screen = 'setup';
+  adjust = null;
+  groupLive = null;
+  commit();
+  toast(message);
+  refreshGroup();
+}
+
+async function endShared() {
+  const c = cloudOf();
+  if (!confirm('End this session for everyone? Results are saved to the group history.')) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await flushScores();
+    if (!cloudOf()) return;
+    if (outbox.count(c.sid)) { toast('No connection. Some scores are still waiting to be sent, so the session cannot be ended yet.'); return; }
+    try {
+      await account.call('POST', `/sessions/${c.sid}/end`, { rev: cloudOf().rev, record: sessionRecord(state.plan) });
+      break;
+    } catch (err) {
+      if (err.status === 401) { authLost(); return; }
+      if (err.status === 409 && err.data.session && attempt < 2) { mergeRemote(err.data.session); if (!cloudOf()) return; continue; }
+      if (err.status === 409 && err.data.ended) break;
+      toast(err.status === 0 ? 'No connection. The session can only be ended while online.' : err.message);
+      return;
+    }
+  }
+  if (!cloudOf()) return;
+  rememberPlayers(state.plan.players, true, state.plan.cfg.rated === false);
+  sessionEnded('Session saved to the group history');
+}
+
+// ---------- watch link (read-only, no account) ----------
+
+function startWatch(token) {
+  watch = { token, doc: null, status: 'loading', groupName: '', rev: 0, tab: 'rounds', connected: false };
+  const load = async () => {
+    try {
+      const res = await request('GET', `/watch/${token}`);
+      Object.assign(watch, res.session);
+      if (watch.status === 'ended') { watchStream?.close(); watch.connected = false; }
+    } catch (err) {
+      if (err.status === 404) { watch.doc = null; watch.status = 'missing'; watchStream?.close(); } else if (!watch.doc) watch.status = 'offline';
+    }
+    render(true);
+  };
+  watchStream = liveStream(`/watch/${token}/events`, {
+    onOpen: load,
+    onStatus: (up) => { watch.connected = up; render(true); },
+    onFatal: load,
+    onEvent: (ev) => {
+      if (ev.type === 'scores' && watch.doc && ev.rev === watch.rev + 1) {
+        for (const op of ev.ops) { const m = watch.doc.rounds[op.r]?.matches[op.m]; if (m) m.score = op.score; }
+        watch.rev = ev.rev;
+        render(true);
+      } else load();
+    },
+  });
+}
+
+// ---------- account screen actions ----------
+
+function formValues(form) {
+  return Object.fromEntries([...new FormData(form)].map(([k, v]) => [k, String(v)]));
+}
+
+async function signIn(path, body) {
+  if (acctUi.busy) return;
+  acctUi.busy = true;
+  acctUi.message = '';
+  render(true);
+  try {
+    const res = await request('POST', path, { body });
+    account.set(res.token, res.user, res.groups || []);
+    const pending = acctUi.pendingJoin;
+    acctUi = { ...freshAcctUi(), pendingJoin: pending };
+    useLibrary();
+    render();
+    if (pending) await joinGroup(pending); else refreshGroup();
+  } catch (err) {
+    acctUi.busy = false;
+    acctUi.error = true;
+    acctUi.message = err.message;
+    render(true);
+  }
+}
+
+async function ownerCall(method, path, body, after) {
+  try {
+    const res = await account.call(method, path, body);
+    await after?.(res);
+    await refreshGroup();
+    render(true);
+  } catch (err) {
+    cloudError(err);
+  }
+}
+
+const cloudActions = {
+  'acct-mode'(el) { acctUi.mode = el.dataset.mode; acctUi.message = ''; render(true); },
+  'acct-login'(form) {
+    const v = formValues(form);
+    signIn('/auth/login', { email: v.email, password: v.password });
+  },
+  'acct-signup'(form) {
+    const v = formValues(form);
+    signIn('/auth/signup', { email: v.email, name: v.name, password: v.password });
+  },
+  'acct-logout'() {
+    const c = cloudOf();
+    const waiting = c ? outbox.count(c.sid) : 0;
+    if (!confirm(waiting ? `Sign out? ${waiting} scores have not been sent yet and will be lost.` : 'Sign out on this phone?')) return;
+    account.call('POST', '/auth/logout').catch(() => {});
+    if (c) outbox.clear(c.sid);
+    authLost('Signed out');
+  },
+  async 'acct-delete'() {
+    const pw = prompt('Type your password to delete your account. This cannot be undone.');
+    if (!pw) return;
+    try {
+      await account.call('DELETE', '/me', { password: pw });
+      authLost('Account deleted');
+    } catch (err) { cloudError(err); }
+  },
+  'pick-group'(el) { switchGroup(el.dataset.gid); },
+  async 'group-create'(form) {
+    const name = formValues(form).name.trim();
+    if (!name) { toast('Give the group a name.'); return; }
+    try {
+      const res = await account.call('POST', '/groups', { name });
+      account.setGroups([...account.groups, res.group]);
+      switchGroup(res.group.id);
+    } catch (err) { cloudError(err); }
+  },
+  'group-join'(form) {
+    const code = formValues(form).code.trim();
+    if (!code) { toast('Enter the invite code.'); return; }
+    joinGroup(code);
+  },
+  async 'copy-invite'() {
+    const url = `${location.origin}${location.pathname}#join=${acctUi.detail.group.inviteCode}`;
+    toast((await copyText(url)) ? 'Invite link copied' : 'Could not copy on this browser.');
+  },
+  'renew-invite'() {
+    if (!confirm('Make a new invite code? The old link stops working. Current members stay.')) return;
+    ownerCall('POST', `/groups/${account.group.id}/invite`);
+  },
+  'member-remove'(el) {
+    if (!confirm(`Remove ${el.dataset.name} from the group?`)) return;
+    ownerCall('DELETE', `/groups/${account.group.id}/members/${el.dataset.uid}`);
+  },
+  'member-reset'(el) {
+    if (!confirm(`Give ${el.dataset.name} a new temporary password? Their current password stops working.`)) return;
+    ownerCall('POST', `/groups/${account.group.id}/members/${el.dataset.uid}/reset-password`, undefined, (res) => {
+      acctUi.tempPassword = { name: el.dataset.name, value: res.tempPassword };
+    });
+  },
+  async 'leave-group'() {
+    if (state.plan?.cloud) { toast('End the shared session first.'); return; }
+    if (!confirm(`Leave ${account.group.name}? If you are the last member, the group and its history are deleted.`)) return;
+    try {
+      await account.call('DELETE', `/groups/${account.group.id}/members/me`);
+      acctUi.detail = null;
+      groupLive = null;
+      await refreshGroup();
+      useLibrary();
+      render(true);
+    } catch (err) { cloudError(err); }
+  },
+  async 'upload-local'() {
+    const gid = account.group.id;
+    acctUi.busy = true;
+    render(true);
+    try {
+      if (localLib.roster.length) {
+        await account.call('PUT', `/groups/${gid}/roster`, { players: localLib.roster.map((r) => ({ name: r.name, rating: r.rating ?? null, keep: true })) });
+      }
+      let added = 0;
+      if (localLib.history.length) added = (await account.call('POST', `/groups/${gid}/history`, { records: localLib.history })).added;
+      localStorage.setItem(`padel-uploaded-${gid}`, '1');
+      acctUi.busy = false;
+      acctUi.error = false;
+      acctUi.message = `Added. ${plural(added, 'session was', 'sessions were')} new to the group.`;
+      await refreshGroup();
+      render(true);
+    } catch (err) {
+      acctUi.busy = false;
+      render(true);
+      cloudError(err, 'Nothing was uploaded.');
+    }
+  },
+  async 'open-live'() {
+    if (!groupLive) return;
+    const scored = state.plan && !state.plan.cloud && state.plan.rounds.some((r) => r.matches.some((m) => m.score));
+    if (scored && !confirm('Open the group session? The session on this phone will be dropped.')) return;
+    try {
+      const res = await account.call('GET', `/sessions/${groupLive.id}`);
+      if (res.session.status !== 'live') { groupLive = null; render(true); toast('That session has just ended.'); refreshGroup(); return; }
+      openShared(res.session);
+    } catch (err) { cloudError(err); }
+  },
+  'go-live'() { goLive(false); },
+  async 'copy-watch'() {
+    const url = `${location.origin}${location.pathname}#watch=${state.plan.cloud.shareToken}`;
+    toast((await copyText(url)) ? 'Watch link copied' : 'Could not copy on this browser.');
+  },
+  'watch-tab'(el) { watch.tab = el.dataset.tab; render(); },
+  'leave-watch'() { history.replaceState(null, '', location.pathname + location.search); location.reload(); },
+};
 
 // ---------- events ----------
 
@@ -330,6 +949,7 @@ const actions = {
     state.screen = 'play';
     adjust = null;
     commit();
+    if (account.active) goLive(true);
   },
   tab(el) {
     state.plan.tab = el.dataset.tab;
@@ -350,6 +970,7 @@ const actions = {
   'remove-added'(el) { adjust.added.splice(Number(el.dataset.index), 1); adjust.message = ''; render(true); },
   replan() { applyReplan(); },
   'new-session'() {
+    if (state.plan.cloud) { endShared(); return; }
     if (!confirm('End this session? Results are saved to History and the schedule is cleared.')) return;
     const saved = archiveSession();
     state.plan = null;
@@ -373,7 +994,7 @@ const actions = {
     const form = liveForm(state.plan);
     rememberPlayers(state.plan.players, true);
     for (const r of form.flagged) setRosterRating(keyOf(r.name), r.suggested);
-    saveLibrary(lib);
+    persistLib();
     save(state);
     toast(`Saved ratings updated for ${form.flagged.map((r) => r.name).join(', ')}`);
   },
@@ -397,23 +1018,32 @@ const actions = {
   'roster-edit'() { rosterEditing = !rosterEditing; render(true); },
   'roster-remove'(el) {
     lib.roster = lib.roster.filter((r) => r.key !== el.dataset.key);
-    saveLibrary(lib);
+    persistLib();
+    pushRoster({ remove: [el.dataset.key] });
     if (!lib.roster.length) rosterEditing = false;
     render(true);
   },
   'open-history'() { state.screen = 'history'; historyPick = null; render(); },
   'close-history'() { state.screen = state.plan ? (state.plan.startedAt ? 'play' : 'plan') : 'setup'; commit(); },
+  'open-account'() { state.screen = 'account'; acctUi.message = ''; acctUi.tempPassword = null; commit(); refreshGroup(); },
+  'close-account'() { state.screen = state.plan ? (state.plan.startedAt ? 'play' : 'plan') : 'setup'; commit(); },
   'pick-player'(el) { historyPick = historyPick === el.dataset.key ? null : el.dataset.key; render(true); },
   'delete-session'(el) {
-    if (!confirm('Delete this session from History?')) return;
+    if (!confirm(account.active ? 'Delete this session from the group history, for everyone?' : 'Delete this session from History?')) return;
+    const gone = lib.history.find((s) => s.id === el.dataset.id);
+    if (account.active && gone?.sid) {
+      account.call('DELETE', `/groups/${account.group.id}/history/${gone.sid}`).catch((err) => cloudError(err, 'Could not delete it for the group.'));
+    }
     lib.history = lib.history.filter((s) => s.id !== el.dataset.id);
-    saveLibrary(lib);
+    persistLib();
     render(true);
   },
   'clear-history'() {
-    if (!confirm('Delete all past sessions? Saved players are kept.')) return;
+    if (account.active && account.group.role !== 'owner') { toast('Only the group owner can clear the whole history.'); return; }
+    if (!confirm(account.active ? 'Delete all past sessions for the whole group? Saved players are kept.' : 'Delete all past sessions? Saved players are kept.')) return;
+    if (account.active) account.call('DELETE', `/groups/${account.group.id}/history/all`).catch((err) => cloudError(err, 'Could not clear the group history.'));
     lib.history = [];
-    saveLibrary(lib);
+    persistLib();
     render();
   },
   'apply-history-form'() {
@@ -422,7 +1052,7 @@ const actions = {
       if (!lib.roster.some((x) => x.key === r.key)) lib.roster.push({ key: r.key, name: r.name, rating: r.suggested });
       setRosterRating(r.key, r.suggested);
     }
-    saveLibrary(lib);
+    persistLib();
     save(state);
     render(true);
     toast(`Saved ratings updated for ${rows.map((r) => r.name).join(', ')}`);
@@ -435,7 +1065,9 @@ const actions = {
     toast((await copyText(text)) ? 'Copied. Paste it in your group chat.' : 'Could not copy on this browser.');
   },
   async 'share-link'() {
-    const url = `${location.origin}${location.pathname}#${await encodeShare(state)}`;
+    const copy = JSON.parse(JSON.stringify(state));
+    if (copy.plan) delete copy.plan.cloud;
+    const url = `${location.origin}${location.pathname}#${await encodeShare(copy)}`;
     toast((await copyText(url)) ? 'Link copied' : 'Could not copy on this browser.');
   },
 };
@@ -444,6 +1076,13 @@ root.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
   if (!el || el.disabled) return;
   actions[el.dataset.action]?.(el);
+});
+
+root.addEventListener('submit', (e) => {
+  const form = e.target.closest('form[data-submit]');
+  if (!form) return;
+  e.preventDefault();
+  actions[form.dataset.submit]?.(form);
 });
 
 root.addEventListener('input', (e) => {
@@ -478,14 +1117,37 @@ root.addEventListener('change', (e) => {
 
 // Enter moves to the next field instead of doing nothing.
 root.addEventListener('keydown', (e) => {
-  if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
+  if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox' || e.target.closest('form')) return;
   const inputs = [...root.querySelectorAll('input[type="text"]')];
   const next = inputs[inputs.indexOf(e.target) + 1];
   e.preventDefault();
   if (next) next.focus(); else e.target.blur();
 });
 
-importFromHash().finally(() => render());
+Object.assign(actions, cloudActions);
+
+function boot() {
+  useLibrary();
+  const c = state.plan?.cloud;
+  if (c && (!account.signedIn || !account.groups.some((g) => g.id === c.gid))) { state.plan = null; save(state); }
+  render();
+  if (watch) return;
+  if (state.plan?.cloud) connectLive();
+  refreshGroup();
+}
+
+function wake() {
+  if (document.visibilityState === 'hidden') return;
+  if (watch) { watchStream?.kick(); return; }
+  stream?.kick();
+  flushScores();
+  if (Date.now() - lastRefresh > 20000) refreshGroup();
+}
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('online', wake);
+window.addEventListener('hashchange', () => { if (/^#(watch|join)=/.test(location.hash)) location.reload(); });
+
+importFromHash().finally(boot);
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

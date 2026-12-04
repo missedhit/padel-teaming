@@ -42,11 +42,11 @@ function tabs(active) {
   return `<nav class="tabs" role="tablist">${item('rounds', 'Rounds')}${item('table', 'Table')}${item('adjust', 'Adjust')}${item('info', 'Info')}</nav>`;
 }
 
-function tableView(plan, format) {
+export function tableView(plan, format, withCheck = true) {
   const lb = leaderboard(plan.players, plan.rounds);
   const any = lb.rows.some((r) => r.played > 0);
   if (!any) return '<section class="card"><p class="empty">No scores yet. Enter the first result in the Rounds tab.</p></section>';
-  const check = plan.cfg.rated === false ? '' : formCard(plan);
+  const check = !withCheck || plan.cfg.rated === false ? '' : formCard(plan);
   const unit = format.kind === 'americano' ? 'Pts' : 'Games';
   const rows = lb.rows.map((r) => `<tr class="${r.active ? '' : 'left'}">
       <td>${r.rank ?? '-'}</td>
@@ -156,7 +156,16 @@ function infoView(plan, format, view) {
       <button class="ghost" data-action="share-link">Copy link</button>
     </div>
     <p class="hint">The text is ready for WhatsApp. The link opens this exact session, scores included, on another phone.</p>
-  </section>`;
+  </section>
+  ${view.cloud?.shared ? `<section class="card">
+    <h3>Live for ${esc(view.cloud.groupName)}</h3>
+    <p class="hint">Every member of the group sees this session and can enter scores. The watch link lets anyone follow along without an account; they cannot change anything.</p>
+    <button class="primary wide" data-action="copy-watch">Copy watch link</button>
+  </section>` : view.cloud?.canShare ? `<section class="card">
+    <h3>Only on this phone</h3>
+    <p class="hint">This session is not shared with ${esc(view.cloud.groupName)} yet.</p>
+    <button class="primary wide" data-action="go-live">Share it live with the group</button>
+  </section>` : ''}`;
 }
 
 export function playView(state, view, adjust) {
@@ -193,7 +202,10 @@ export function playView(state, view, adjust) {
       <h1>${esc(shortLabel(format))}</h1>
       <p id="progress">${esc(progressText(plan))}</p>
     </div>
-    <span class="pill">${plural(active.length, 'player', 'players')}</span>
+    <span class="pillcol">
+      <span class="pill">${plural(active.length, 'player', 'players')}</span>
+      ${view.cloud?.shared ? `<span class="pill sync" id="sync">${esc(view.cloud.status)}</span>` : ''}
+    </span>
   </header>
   <div class="meter" aria-hidden="true"><i id="meter" style="width:${total ? (done / total) * 100 : 0}%"></i></div>
   ${tabs(tab)}

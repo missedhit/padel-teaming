@@ -37,7 +37,7 @@ function rosterView(s, lib, editing, rated) {
     <div class="chips">${chips}</div>`;
 }
 
-export function setupView(state, errors = [], lib = { roster: [], history: [] }, rosterEditing = false) {
+export function setupView(state, errors = [], lib = { roster: [], history: [] }, rosterEditing = false, cloud = {}) {
   const s = state.setup;
   const rated = s.rated !== false;
   const named = s.players.filter((p) => p.name.trim() !== '' || (rated && String(p.rating).trim() !== '')).length;
@@ -55,10 +55,18 @@ export function setupView(state, errors = [], lib = { roster: [], history: [] },
   <header class="top">
     <div class="split">
       <h1>Padel Planner</h1>
-      ${lib.history.length ? '<button class="link tight" data-action="open-history">History</button>' : ''}
+      <span class="toplinks">
+        ${lib.history.length ? '<button class="link tight" data-action="open-history">History</button>' : ''}
+        <button class="link tight" data-action="open-account">${cloud.label ? esc(cloud.label) : 'Sign in'}</button>
+      </span>
     </div>
     <p>Tell it who is playing and for how long. It picks the format and the pairings.</p>
   </header>
+
+  ${cloud.live ? `<section class="banner">
+    <p><b>${esc(cloud.groupName)}</b> has a session in progress.</p>
+    <button class="primary" data-action="open-live">Open it</button>
+  </section>` : ''}
 
   <section class="card">
     <h2>How long do you have?</h2>

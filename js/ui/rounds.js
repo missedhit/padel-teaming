@@ -11,7 +11,7 @@ export function currentRoundIndex(rounds) {
 export function roundsView(rounds, opts) {
   const byId = new Map(opts.players.map((p) => [p.id, p]));
   const name = (id) => esc(byId.get(id)?.name ?? '?');
-  const current = opts.editable ? currentRoundIndex(rounds) : -1;
+  const current = opts.editable || opts.highlight ? currentRoundIndex(rounds) : -1;
   const max = opts.format.target;
 
   const team = (ids, side) => {

@@ -85,9 +85,9 @@ export async function decodeShare(fragment) {
 const LIBRARY_KEY = 'padel-library-v1';
 const MAX_SESSIONS = 60;
 
-export function loadLibrary() {
+export function loadLibrary(key = LIBRARY_KEY) {
   try {
-    const lib = JSON.parse(localStorage.getItem(LIBRARY_KEY) || 'null');
+    const lib = JSON.parse(localStorage.getItem(key) || 'null');
     if (lib && Array.isArray(lib.roster) && Array.isArray(lib.history)) return lib;
   } catch {
     // fall through to an empty library
@@ -95,10 +95,11 @@ export function loadLibrary() {
   return { roster: [], history: [] };
 }
 
-export function saveLibrary(lib) {
+export function saveLibrary(lib, key = LIBRARY_KEY) {
   try {
-    lib.history = lib.history.slice(-MAX_SESSIONS);
-    localStorage.setItem(LIBRARY_KEY, JSON.stringify(lib));
+    // The phone's own history is capped; a group's history is owned by the server.
+    if (key === LIBRARY_KEY) lib.history = lib.history.slice(-MAX_SESSIONS);
+    localStorage.setItem(key, JSON.stringify(lib));
   } catch {
     // storage unavailable: the library lasts for this visit only
   }
